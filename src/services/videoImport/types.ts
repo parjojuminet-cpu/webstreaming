@@ -56,6 +56,9 @@ export interface LinkInspectionDiagnostics {
   verifiability: PlaybackVerifiability;
   verifiabilityNoteId: string;
   verifiabilityNoteEn: string;
+  isDuplicate?: boolean;
+  duplicateVideoId?: string;
+  sourceKey?: string;
 }
 
 export interface PlaybackVerificationResult {

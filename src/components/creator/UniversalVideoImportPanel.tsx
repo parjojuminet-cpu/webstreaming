@@ -254,7 +254,10 @@ export const UniversalVideoImportPanel: React.FC<UniversalVideoImportPanelProps>
     try {
       const diag = await inspectCreatorVideoLink(trimmed);
       setInspection(diag);
-      setLinkStatus(diag.linkStatus);
+      setLinkStatus(diag.isDuplicate ? 'unavailable' : diag.linkStatus);
+      if (diag.isDuplicate) {
+        onInvalidate();
+      }
       if (diag.durationSecondsHint) {
         setDetectedDurationSec(diag.durationSecondsHint);
       }
@@ -881,6 +884,7 @@ export const UniversalVideoImportPanel: React.FC<UniversalVideoImportPanelProps>
   const isConditionalEmbedProvider = Boolean(inspection?.verifiability === 'conditional');
   const canPreview =
     Boolean(inspection?.detected) &&
+    !inspection?.isDuplicate &&
     (linkStatus === 'embeddable' || linkStatus === 'uncertain');
   const canContinue =
     playbackStatus === 'verified_playing' && Boolean(inspection?.provider);
@@ -980,8 +984,13 @@ export const UniversalVideoImportPanel: React.FC<UniversalVideoImportPanelProps>
           </div>
 
           {inspection?.detected && (
-            <span className="text-[11px] font-mono font-semibold">
-              {inspection.platformLabel}
+            <span className="text-[11px] font-mono font-semibold flex items-center gap-2">
+              {inspection.isDuplicate && (
+                <span className="px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold tracking-wide">
+                  {locale === 'id' ? 'DUPLIKAT DITOLAK' : 'DUPLICATE REJECTED'}
+                </span>
+              )}
+              <span>{inspection.platformLabel}</span>
             </span>
           )}
         </div>

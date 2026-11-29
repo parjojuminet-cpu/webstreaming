@@ -35,6 +35,7 @@ import {
   createVideoDeletionJobSql,
   deleteCreatorMediaByVideoIdSql,
   deleteThumbnailAssetSql,
+  findDuplicateCreatorMediaSql,
   findPaymentForWebhookSql,
   fulfillPaymentAtomicSql,
   getAdminFinanceOverviewSql,
@@ -43,6 +44,7 @@ import {
   getLatestVideoDeletionJobSql,
   getPaymentByIdSql,
   getPaymentStatusSnapshotSql,
+  getPublicMetricsSnapshotSql,
   getStreamAuthContextSql,
   getThumbnailAssetSql,
   getUserEntitlementsSql,
@@ -50,12 +52,14 @@ import {
   isWebhookProcessedSql,
   listVideoDeletionJobsSql,
   precheckCreateOrderSql,
+  recordVideoViewOnceSql,
   recordWebhookOnlyOrFailureSql,
   refundPaymentAtomicSql,
   requestCreatorPayoutAtomicSql,
   savePendingPaymentOrderSql,
   saveThumbnailAssetSql,
   spendCreditsAtomicSql,
+  syncCreatorFollowSql,
   updatePayoutStatusSql,
   updatePlatformSettingsSql,
   updatePlaybackProgressSql,
@@ -76,6 +80,7 @@ import {
 import {
   VALID_RESTORABLE_STATUSES,
   buildAssetRefFingerprint,
+  buildCanonicalSourceKey,
   deleteFileIfExists,
   firestoreCommitVideoFields,
   firestoreDeleteDocument,
@@ -792,6 +797,23 @@ export function createApiApp(): Express {
         .toString('hex')}${videoSpec?.ext || imageExt}`;
 
       if (videoSpec) {
+        const contentSha256 = crypto
+          .createHash('sha256')
+          .update(bodyBuffer)
+          .digest('hex');
+
+        const dup = await findDuplicateCreatorMediaSql({ contentSha256 });
+        if (dup) {
+          res.status(409).json({
+            error:
+              'Video yang identik sudah pernah diunggah sebelumnya (file memori sama, meskipun nama file berbeda). Unggah ditolak untuk mencegah duplikasi konten.',
+            code: 'DUPLICATE_MEDIA_FILE',
+            matchedBy: dup.matchedBy,
+            existingVideoId: dup.videoId,
+          });
+          return;
+        }
+
         const target = safeResolveUploadedAsset(UPLOADS_DIR, uid, uniqueName);
         if (!target) {
           res.status(400).json({ error: 'Invalid upload path.' });
@@ -815,6 +837,7 @@ export function createApiApp(): Express {
           assetRef: `private/uploads/${uid}/${uniqueName}`,
           mimeType: videoSpec.mime,
           sizeBytes: bodyBuffer.length,
+          contentSha256,
         });
         return;
       }
@@ -990,6 +1013,21 @@ export function createApiApp(): Express {
   // CHUNKED LOCAL UPLOAD INIT & COMPLETE + CLOUDFLARE STREAM DIRECT UPLOAD
   // =========================================================================
 
+  const normalizeSha256Input = (raw: unknown): string | null => {
+    if (typeof raw !== 'string') return null;
+    const clean = raw.trim().toLowerCase();
+    return /^[a-f0-9]{64}$/.test(clean) ? clean : null;
+  };
+
+  const computeFileSha256Hex = (filePath: string): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const hash = crypto.createHash('sha256');
+      const stream = fs.createReadStream(filePath);
+      stream.on('data', (chunk) => hash.update(chunk));
+      stream.on('end', () => resolve(hash.digest('hex')));
+      stream.on('error', reject);
+    });
+
   app.post('/api/creator/upload-media/init', requireAuth, async (req: AuthedRequest, res) => {
     const uid = req.user!.uid;
     if (!isValidSafeId(uid)) {
@@ -997,11 +1035,12 @@ export function createApiApp(): Express {
       return;
     }
 
-    const { filename, mimeType, totalBytes, totalChunks } = req.body as {
+    const { filename, mimeType, totalBytes, totalChunks, contentSha256 } = req.body as {
       filename?: unknown;
       mimeType?: unknown;
       totalBytes?: unknown;
       totalChunks?: unknown;
+      contentSha256?: unknown;
     };
 
     const safeFilename = typeof filename === 'string' ? filename.slice(0, 180) : 'video.mp4';
@@ -1034,6 +1073,21 @@ export function createApiApp(): Express {
       return;
     }
 
+    const normalizedSha = normalizeSha256Input(contentSha256);
+    if (normalizedSha) {
+      const dup = await findDuplicateCreatorMediaSql({ contentSha256: normalizedSha });
+      if (dup) {
+        res.status(409).json({
+          error:
+            'Video yang identik sudah pernah diunggah sebelumnya (file memori sama, meskipun nama file berbeda). Unggah ditolak untuk mencegah duplikasi konten.',
+          code: 'DUPLICATE_MEDIA_FILE',
+          matchedBy: dup.matchedBy,
+          existingVideoId: dup.videoId,
+        });
+        return;
+      }
+    }
+
     const uploadId = `up-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
     const sessionDir = path.resolve(CHUNK_UPLOADS_DIR, uid, uploadId);
     try {
@@ -1047,6 +1101,7 @@ export function createApiApp(): Express {
           mime: spec.mime,
           totalBytes,
           totalChunks,
+          contentSha256: normalizedSha,
           createdAtMs: Date.now(),
         })
       );
@@ -1117,12 +1172,27 @@ export function createApiApp(): Express {
 
       fs.rmSync(sessionDir, { recursive: true, force: true });
 
+      const contentSha256 = await computeFileSha256Hex(target);
+      const dup = await findDuplicateCreatorMediaSql({ contentSha256 });
+      if (dup) {
+        fs.rmSync(target, { force: true });
+        res.status(409).json({
+          error:
+            'Video yang identik sudah pernah diunggah sebelumnya (file memori sama, meskipun nama file berbeda). Unggah ditolak untuk mencegah duplikasi konten.',
+          code: 'DUPLICATE_MEDIA_FILE',
+          matchedBy: dup.matchedBy,
+          existingVideoId: dup.videoId,
+        });
+        return;
+      }
+
       res.json({
         kind: 'video',
         provider: 'private_storage',
         assetRef: `private/uploads/${uid}/${uniqueName}`,
         mimeType: meta.mime,
         sizeBytes: assembledBytes,
+        contentSha256,
       });
     } catch (err) {
       res.status(500).json({
@@ -1150,10 +1220,11 @@ export function createApiApp(): Express {
         return;
       }
 
-      const { uploadLength, filename, maxDurationSeconds } = req.body as {
+      const { uploadLength, filename, maxDurationSeconds, contentSha256 } = req.body as {
         uploadLength?: unknown;
         filename?: unknown;
         maxDurationSeconds?: unknown;
+        contentSha256?: unknown;
       };
 
       const maxAllowedBytes = 30 * 1024 * 1024 * 1024; // 30 GB
@@ -1169,6 +1240,21 @@ export function createApiApp(): Express {
         return;
       }
 
+      const normalizedSha = normalizeSha256Input(contentSha256);
+      if (normalizedSha) {
+        const dup = await findDuplicateCreatorMediaSql({ contentSha256: normalizedSha });
+        if (dup) {
+          res.status(409).json({
+            error:
+              'Video yang identik sudah pernah diunggah sebelumnya (file memori sama, meskipun nama file berbeda). Unggah ditolak untuk mencegah duplikasi konten.',
+            code: 'DUPLICATE_MEDIA_FILE',
+            matchedBy: dup.matchedBy,
+            existingVideoId: dup.videoId,
+          });
+          return;
+        }
+      }
+
       try {
         const result = await createCloudflareTusDirectUpload({
           uploadLength,
@@ -1180,6 +1266,7 @@ export function createApiApp(): Express {
         res.json({
           ...result,
           provider: 'cloudflare_stream' as const,
+          ...(normalizedSha ? { contentSha256: normalizedSha } : {}),
         });
       } catch (err) {
         res.status(502).json({
@@ -1254,7 +1341,31 @@ export function createApiApp(): Express {
 
       try {
         const result = await inspectUniversalVideoLink(url.trim());
-        res.json(result);
+        const sourceKey =
+          result.detected && result.provider
+            ? buildCanonicalSourceKey(result.provider, result.canonicalRef)
+            : null;
+        if (sourceKey) {
+          const dup = await findDuplicateCreatorMediaSql({ sourceKey });
+          if (dup) {
+            res.json({
+              ...result,
+              sourceKey,
+              isDuplicate: true,
+              duplicateVideoId: dup.videoId,
+              linkStatus: 'unavailable',
+              reasonCode: 'DUPLICATE_VIDEO_SOURCE',
+              messageId: `Tautan atau video ${result.platformLabel} ini sudah ada di DELOKEN (ID: ${dup.videoId}). Unggahan duplikat dari sumber yang sama ditolak otomatis.`,
+              messageEn: `This ${result.platformLabel} video/source is already registered on DELOKEN (ID: ${dup.videoId}). Duplicate links from the same video source are automatically rejected.`,
+            });
+            return;
+          }
+        }
+        res.json({
+          ...result,
+          ...(sourceKey ? { sourceKey } : {}),
+          isDuplicate: false,
+        });
       } catch (err) {
         res.status(500).json({
           error:
@@ -1289,15 +1400,70 @@ export function createApiApp(): Express {
   ]);
 
   app.post(
+    '/api/creator/check-media-duplicate',
+    requireAuth,
+    async (req: AuthedRequest, res) => {
+      const { provider, assetRef, contentSha256, excludeVideoId } = req.body as {
+        provider?: unknown;
+        assetRef?: unknown;
+        contentSha256?: unknown;
+        excludeVideoId?: unknown;
+      };
+
+      const normalizedSha = normalizeSha256Input(contentSha256);
+      const sourceKey =
+        typeof provider === 'string' && typeof assetRef === 'string'
+          ? buildCanonicalSourceKey(provider, assetRef)
+          : null;
+
+      if (!normalizedSha && !sourceKey) {
+        res.json({ duplicate: false, sourceKey: sourceKey ?? null });
+        return;
+      }
+
+      try {
+        const dup = await findDuplicateCreatorMediaSql({
+          sourceKey,
+          contentSha256: normalizedSha,
+          excludeVideoId: isValidSafeId(excludeVideoId) ? excludeVideoId : null,
+        });
+        if (dup) {
+          const isFile = dup.matchedBy === 'file_hash';
+          res.json({
+            duplicate: true,
+            matchedBy: dup.matchedBy,
+            existingVideoId: dup.videoId,
+            sourceKey,
+            messageId: isFile
+              ? `File video yang identik sudah ada di DELOKEN (ID: ${dup.videoId}). Unggahan video duplikat dari memori ditolak.`
+              : `Video dari tautan atau sumber yang sama sudah ada di DELOKEN (ID: ${dup.videoId}). Duplikat link ditolak.`,
+            messageEn: isFile
+              ? `An identical video file is already registered on DELOKEN (ID: ${dup.videoId}). Duplicate file upload rejected.`
+              : `A video from the same link/source is already registered on DELOKEN (ID: ${dup.videoId}). Duplicate link rejected.`,
+          });
+          return;
+        }
+        res.json({ duplicate: false, sourceKey });
+      } catch (err) {
+        res.status(isSqlConfigured() ? 500 : 503).json({
+          error:
+            err instanceof Error ? err.message : 'Gagal memeriksa duplikasi media.',
+        });
+      }
+    }
+  );
+
+  app.post(
     '/api/creator/register-video-media',
     requireAuth,
     async (req: AuthedRequest, res) => {
       const uid = req.user!.uid;
-      const { videoId, provider, assetRef, mimeType } = req.body as {
+      const { videoId, provider, assetRef, mimeType, contentSha256 } = req.body as {
         videoId?: unknown;
         provider?: unknown;
         assetRef?: unknown;
         mimeType?: unknown;
+        contentSha256?: unknown;
       };
 
       if (
@@ -1455,13 +1621,36 @@ export function createApiApp(): Express {
         }
       }
 
+      const sourceKey = buildCanonicalSourceKey(typedProvider, trimmedRef);
+      const normalizedSha = normalizeSha256Input(contentSha256);
+
       try {
+        const dup = await findDuplicateCreatorMediaSql({
+          sourceKey,
+          contentSha256: normalizedSha,
+          excludeVideoId: videoId,
+        });
+        if (dup) {
+          const isFile = dup.matchedBy === 'file_hash';
+          res.status(409).json({
+            error: isFile
+              ? `Video identik dari memori sudah ada di DELOKEN (ID: ${dup.videoId}). Pendaftaran duplikat ditolak.`
+              : `Video dari tautan/sumber yang sama sudah ada di DELOKEN (ID: ${dup.videoId}). Pendaftaran duplikat ditolak.`,
+            code: isFile ? 'DUPLICATE_MEDIA_FILE' : 'DUPLICATE_VIDEO_SOURCE',
+            matchedBy: dup.matchedBy,
+            existingVideoId: dup.videoId,
+          });
+          return;
+        }
+
         await upsertCreatorMediaSql({
           videoId,
           creatorId: uid,
           provider: typedProvider,
           assetRef: trimmedRef,
           mimeType: typeof mimeType === 'string' ? mimeType.slice(0, 60) : undefined,
+          sourceKey: sourceKey ?? undefined,
+          contentSha256: normalizedSha ?? undefined,
           updatedAtIso: new Date().toISOString(),
         });
         res.json({ ok: true, videoId });
@@ -2714,8 +2903,12 @@ export function createApiApp(): Express {
     }
   });
 
-  app.get('/api/videos/metrics', (_req, res) => {
+  app.get('/api/videos/metrics', async (_req, res) => {
     try {
+      if (isSqlConfigured()) {
+        res.json(await getPublicMetricsSnapshotSql());
+        return;
+      }
       res.json(getPublicMetricsSnapshot());
     } catch {
       res.json({ videoViews: {}, creatorFollowers: {} });
@@ -2750,7 +2943,9 @@ export function createApiApp(): Express {
           .split(',')[0]
           .trim()
           .slice(0, 64);
-      const result = await recordVideoViewOnce(viewerKey, videoId);
+      const result = isSqlConfigured()
+        ? await recordVideoViewOnceSql(viewerKey, videoId)
+        : await recordVideoViewOnce(viewerKey, videoId);
       res.json({ videoId, ...result });
     } catch {
       res.status(500).json({ error: 'Failed to record view.' });
@@ -2768,11 +2963,9 @@ export function createApiApp(): Express {
         return;
       }
       try {
-        const followerCount = await syncCreatorFollowServer(
-          req.user!.uid,
-          creatorId,
-          following
-        );
+        const followerCount = isSqlConfigured()
+          ? await syncCreatorFollowSql(req.user!.uid, creatorId, following)
+          : await syncCreatorFollowServer(req.user!.uid, creatorId, following);
         res.json({ creatorId, following, followerCount });
       } catch {
         res.status(500).json({ error: 'Failed to sync creator follow count.' });

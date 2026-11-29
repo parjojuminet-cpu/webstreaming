@@ -68,6 +68,8 @@ export interface CreatorMediaBinding {
   provider: VideoAssetProvider;
   assetRef: string;
   mimeType?: string;
+  sourceKey?: string;
+  contentSha256?: string;
   updatedAtIso: string;
 }
 

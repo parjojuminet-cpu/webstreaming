@@ -242,9 +242,12 @@ export const BatchVideoImportPanel: React.FC<BatchVideoImportPanelProps> = ({
             durationMinutes: resolvedDuration,
             aspectRatio: resolvedRatio,
             inspection: diag,
-            linkStatus: diag.linkStatus,
-            playbackStatus:
-              diag.verifiability === 'unverifiable' ? 'unverifiable' : 'waiting_play',
+            linkStatus: diag.isDuplicate ? 'unavailable' : diag.linkStatus,
+            playbackStatus: diag.isDuplicate
+              ? 'play_failed'
+              : diag.verifiability === 'unverifiable'
+              ? 'unverifiable'
+              : 'waiting_play',
             statusNote:
               locale === 'id' ? diag.messageId : diag.messageEn,
           });
@@ -275,6 +278,39 @@ export const BatchVideoImportPanel: React.FC<BatchVideoImportPanelProps> = ({
     await Promise.all(workers);
 
     if (mountedRef.current) {
+      const seenBatchKeys = new Map<string, number>();
+      setItems((prev) =>
+        prev.map((it, idx) => {
+          const diag = it.inspection;
+          if (!diag || !diag.detected || diag.isDuplicate) {
+            return it;
+          }
+          const key =
+            diag.sourceKey ||
+            (diag.provider && diag.canonicalRef
+              ? `${diag.provider}:${diag.canonicalRef}`.toLowerCase()
+              : '');
+          if (!key) return it;
+          const firstIdx = seenBatchKeys.get(key);
+          if (firstIdx !== undefined) {
+            return {
+              ...it,
+              linkStatus: 'unavailable' as const,
+              playbackStatus: 'play_failed' as const,
+              inspection: {
+                ...diag,
+                isDuplicate: true,
+              },
+              statusNote:
+                locale === 'id'
+                  ? `Video duplikat di dalam daftar tempel (sumber sama dengan urutan #${firstIdx + 1}).`
+                  : `Duplicate link inside batch queue (matches item #${firstIdx + 1}).`,
+            };
+          }
+          seenBatchKeys.set(key, idx);
+          return it;
+        })
+      );
       setParsingAndInspecting(false);
     }
   };
@@ -288,6 +324,16 @@ export const BatchVideoImportPanel: React.FC<BatchVideoImportPanelProps> = ({
         ok: false,
         status: 'play_failed',
         note: locale === 'id' ? 'Tautan belum terdeteksi.' : 'Link not detected.',
+      };
+    }
+    if (diag.isDuplicate) {
+      return {
+        ok: false,
+        status: 'play_failed',
+        note:
+          locale === 'id'
+            ? diag.messageId || 'Video duplikat ditolak.'
+            : diag.messageEn || 'Duplicate video rejected.',
       };
     }
     if (diag.verifiability === 'unverifiable') {
@@ -1110,6 +1156,10 @@ export const BatchVideoImportPanel: React.FC<BatchVideoImportPanelProps> = ({
                       {item.saved ? (
                         <span className="text-emerald-700 dark:text-emerald-400">
                           ✓ {locale === 'id' ? 'TERSIMPAN' : 'SAVED'}
+                        </span>
+                      ) : item.inspection?.isDuplicate ? (
+                        <span className="text-rose-700 dark:text-rose-400">
+                          ✕ {locale === 'id' ? 'DUPLIKAT / SUDAH ADA' : 'DUPLICATE / EXISTS'}
                         </span>
                       ) : item.playbackStatus === 'verified_playing' ? (
                         <span className="text-emerald-700 dark:text-emerald-400">

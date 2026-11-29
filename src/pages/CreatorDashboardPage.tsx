@@ -33,6 +33,8 @@ import {
 import { collection, getDocs, query, where } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import {
+  checkCreatorMediaDuplicate,
+  computeFileSha256,
   fetchStreamCapabilities,
   registerCreatorVideoMedia,
   syncCreatorVideoMediaBatch,
@@ -198,6 +200,7 @@ export const CreatorDashboardPage: React.FC<CreatorDashboardPageProps> = ({
     useState<VerifiedImportedVideoPayload | null>(null);
   const [vUploadedFileName, setVUploadedFileName] = useState<string | null>(null);
   const [vUploadedMimeType, setVUploadedMimeType] = useState<string | undefined>(undefined);
+  const [vUploadedSha256, setVUploadedSha256] = useState<string | undefined>(undefined);
   const [uploadingVideoFile, setUploadingVideoFile] = useState(false);
   const [videoUploadProgress, setVideoUploadProgress] = useState<number | null>(null);
   const [streamCaps, setStreamCaps] = useState<StreamCapabilities>({
@@ -469,6 +472,45 @@ export const CreatorDashboardPage: React.FC<CreatorDashboardPageProps> = ({
 
     setUploadingVideoFile(true);
     setVerifiedImportPayload(null);
+    setVUploadedSha256(undefined);
+
+    let fileSha256: string | undefined;
+    try {
+      fileSha256 = await computeFileSha256(file);
+      const dupCheck = await checkCreatorMediaDuplicate({
+        contentSha256: fileSha256,
+      });
+      if (dupCheck.duplicate) {
+        setVideoErr(
+          (locale === 'id' ? dupCheck.messageId : dupCheck.messageEn) ||
+            (locale === 'id'
+              ? 'Video yang identik dari memori perangkat sudah pernah diunggah sebelumnya (meskipun nama file berbeda).'
+              : 'An identical video file from device storage has already been uploaded (even if renamed).')
+        );
+        setVUploadedFileName(null);
+        setVUploadedMimeType(undefined);
+        setVUploadedSha256(undefined);
+        setVAssetRef('');
+        if (vVideoPreviewUrl) {
+          URL.revokeObjectURL(vVideoPreviewUrl);
+          setVVideoPreviewUrl(null);
+        }
+        setUploadingVideoFile(false);
+        e.target.value = '';
+        return;
+      }
+    } catch (err) {
+      setVideoErr(
+        formatFriendlyError(
+          err,
+          'Gagal memeriksa keunikan file video.',
+          'Failed to verify file uniqueness.'
+        )
+      );
+      setUploadingVideoFile(false);
+      e.target.value = '';
+      return;
+    }
 
     if (vVideoPreviewUrl) {
       URL.revokeObjectURL(vVideoPreviewUrl);
@@ -517,20 +559,32 @@ export const CreatorDashboardPage: React.FC<CreatorDashboardPageProps> = ({
 
     try {
       const uploaded = streamCaps.cloudflareStreamConfigured
-        ? await uploadVideoToCloudflareStream(file, (pct) => {
-            setVideoUploadProgress(pct);
-          })
-        : await uploadCreatorMedia(file, (pct) => {
-            setVideoUploadProgress(pct);
-          });
+        ? await uploadVideoToCloudflareStream(
+            file,
+            (pct) => {
+              setVideoUploadProgress(pct);
+            },
+            fileSha256
+          )
+        : await uploadCreatorMedia(
+            file,
+            (pct) => {
+              setVideoUploadProgress(pct);
+            },
+            fileSha256
+          );
 
       if (uploaded.kind === 'video') {
         setVProvider(uploaded.provider);
         setVAssetRef(uploaded.assetRef);
         setVUploadedFileName(file.name);
         setVUploadedMimeType(uploaded.mimeType);
+        setVUploadedSha256(uploaded.contentSha256 || fileSha256);
       }
     } catch (err) {
+      setVUploadedFileName(null);
+      setVUploadedSha256(undefined);
+      setVAssetRef('');
       setVideoErr(
         formatFriendlyError(
           err,
@@ -623,6 +677,21 @@ export const CreatorDashboardPage: React.FC<CreatorDashboardPageProps> = ({
 
     setSubmittingVideo(true);
     try {
+      const dupCheck = await checkCreatorMediaDuplicate({
+        provider: effectiveProvider,
+        assetRef: effectiveAssetRef,
+        contentSha256: vSourceMode === 'device' ? vUploadedSha256 : undefined,
+      });
+      if (dupCheck.duplicate) {
+        setVideoErr(
+          (locale === 'id' ? dupCheck.messageId : dupCheck.messageEn) ||
+            (locale === 'id'
+              ? 'Video atau tautan ini sudah ada di DELOKEN dan tidak dapat diunggah ulang.'
+              : 'This video or link already exists on DELOKEN and cannot be duplicated.')
+        );
+        return;
+      }
+
       const isFreeUpload = vPricingMode === 'free';
       const videoId = await createCreatorVideo(firebaseUser.uid, creatorProfile.name, {
         title: vTitle,
@@ -655,6 +724,7 @@ export const CreatorDashboardPage: React.FC<CreatorDashboardPageProps> = ({
           vSourceMode === 'link' && verifiedImportPayload?.mimeType
             ? verifiedImportPayload.mimeType
             : vUploadedMimeType,
+        contentSha256: vSourceMode === 'device' ? vUploadedSha256 : undefined,
       });
 
       setVTitle('');
@@ -665,6 +735,7 @@ export const CreatorDashboardPage: React.FC<CreatorDashboardPageProps> = ({
       setVerifiedImportPayload(null);
       setVUploadedFileName(null);
       setVUploadedMimeType(undefined);
+      setVUploadedSha256(undefined);
       setVAspectRatio('auto');
       setVDetectedAspectRatio(null);
       setVVideoFitMode('contain');
@@ -1556,6 +1627,18 @@ export const CreatorDashboardPage: React.FC<CreatorDashboardPageProps> = ({
                         defaultCategory={creatorProfile.specialty || 'Events'}
                         initialText={batchPrefillText}
                         onSaveBatchItem={async (item) => {
+                          const dupCheck = await checkCreatorMediaDuplicate({
+                            provider: item.assetProvider,
+                            assetRef: item.assetRef,
+                          });
+                          if (dupCheck.duplicate) {
+                            throw new Error(
+                              (locale === 'id' ? dupCheck.messageId : dupCheck.messageEn) ||
+                                (locale === 'id'
+                                  ? 'Video dari tautan/sumber yang sama sudah ada di DELOKEN.'
+                                  : 'A video from this same link/source already exists on DELOKEN.')
+                            );
+                          }
                           const videoId = await createCreatorVideo(
                             firebaseUser.uid,
                             creatorProfile.name,

@@ -1,6 +1,7 @@
 import {
   bigint,
   doublePrecision,
+  index,
   integer,
   jsonb,
   pgTable,
@@ -124,14 +125,23 @@ export const processedWebhooks = pgTable('processed_webhooks', {
   processedAtMs: bigint('processed_at_ms', { mode: 'number' }).notNull(),
 });
 
-export const creatorMedia = pgTable('creator_media', {
-  videoId: text('video_id').primaryKey(),
-  creatorId: text('creator_id').notNull(),
-  provider: text('provider').notNull(),
-  assetRef: text('asset_ref').notNull(),
-  mimeType: text('mime_type'),
-  updatedAtIso: text('updated_at_iso').notNull(),
-});
+export const creatorMedia = pgTable(
+  'creator_media',
+  {
+    videoId: text('video_id').primaryKey(),
+    creatorId: text('creator_id').notNull(),
+    provider: text('provider').notNull(),
+    assetRef: text('asset_ref').notNull(),
+    mimeType: text('mime_type'),
+    sourceKey: text('source_key'),
+    contentSha256: text('content_sha256'),
+    updatedAtIso: text('updated_at_iso').notNull(),
+  },
+  (table) => [
+    index('idx_creator_media_source_key').on(table.sourceKey),
+    index('idx_creator_media_content_sha256').on(table.contentSha256),
+  ]
+);
 
 export const platformSettings = pgTable('platform_settings', {
   id: text('id').primaryKey(),
@@ -157,5 +167,23 @@ export const videoDeletionJobs = pgTable('video_deletion_jobs', {
   errorCode: text('error_code'),
   errorMessage: text('error_message'),
   completedAt: text('completed_at'),
+});
+
+export const videoViews = pgTable('video_views', {
+  videoId: text('video_id').primaryKey(),
+  viewCount: integer('view_count').notNull().default(0),
+  updatedAtMs: bigint('updated_at_ms', { mode: 'number' }).notNull(),
+});
+
+export const videoViewThrottle = pgTable('video_view_throttle', {
+  throttleKey: text('throttle_key').primaryKey(),
+  lastViewedMs: bigint('last_viewed_ms', { mode: 'number' }).notNull(),
+});
+
+export const creatorFollowers = pgTable('creator_followers', {
+  compositeKey: text('composite_key').primaryKey(),
+  creatorId: text('creator_id').notNull(),
+  followerUid: text('follower_uid').notNull(),
+  createdAtMs: bigint('created_at_ms', { mode: 'number' }).notNull(),
 });
 

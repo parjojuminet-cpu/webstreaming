@@ -1,24 +1,17 @@
 # Security Summary
 
-**Reviewed Files**: 14
-**Issues Resolved**: 3
-
-### Issues Resolved
-| Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
-|---|---|---|---|---|---|---|
-| Webhook Authentication Secret | `server.ts` | 1329 | The fallback PayPal webhook HMAC verification previously allowed `process.env.PAYPAL_WEBHOOK_ID` (a non-secret webhook identifier) as an HMAC signing secret when PayPal REST credentials were absent. | High | Fixed | Removed `PAYPAL_WEBHOOK_ID` from HMAC verification, introduced a dedicated `PAYPAL_WEBHOOK_SECRET` in `.env.example` and `server.ts`, and fail-closed in production when no PayPal REST credentials or `PAYPAL_WEBHOOK_SECRET` are set. |
-| Webhook Settlement Amount Integrity | `server.ts` | 1367, 1460 | PayPal and QRIS webhook handlers checked the order status string without cross-checking the settled payment amount against the server-recorded order total. | Medium | Fixed | Added server-side amount verification comparing PayPal `amount.value` (within $0.02 rounding tolerance) and Midtrans QRIS `gross_amount` against the stored ledger order before fulfilling entitlements or wallet credits. |
-| Creator Payout Currency & Channel Validation | `server.ts` | 1524 | `POST /api/creator/payouts/request` accepted any valid payout method regardless of whether the requested payout currency was `USD` or `IDR`. | Low | Fixed | Enforced strict pairing (`USD` requires `paypal_usd`; `IDR` requires `bank_transfer_idr` or `ewallet_idr`) and narrowed the validated method type server-side. |
+**Reviewed Files**: 16
+**Issues Resolved**: 0
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
 |---|---|---|
-| API Keys & Gateway Secrets | `server.ts`, `.env.example` | PayPal, Midtrans QRIS, playback signing, and webhook HMAC secrets are loaded solely from `process.env` on the Express server and never sent to the browser bundle. |
-| Media Path Confinement & Preview Limit | `server.ts` | `safeResolveMediaFile` enforces `ALLOWED_STREAMS` and `ALLOWED_QUALITIES` allowlists plus `path.resolve` prefix confinement inside `private_media/`. `GET /api/stream/segment/:index` returns `402 PREVIEW_LIMIT_REACHED` whenever `segIndex > payload.maxSeg` (index `29`, 300s). |
-| Authentication & Role Enforcement | `server.ts` | Protected viewer, creator, and admin routes verify Firebase ID tokens via `firebase-admin/auth` (`verifyIdToken`) and check verified admin claims (`isServerAdmin`) before processing mutations or returning private data. |
-| Payment Idempotency & Wallet Atomicity | `server.ts`, `server/paymentService.ts` | Wallet deductions, payment capture, webhooks, creator payouts, and refunds execute sequentially inside `withLedgerLock` with persisted `Idempotency-Key` and `processedWebhooks` tracking to prevent double-spending and duplicate grants. |
-| QR Code Rendering | `src/components/checkout/CheckoutModal.tsx`, `server.ts` | Dynamic QRIS codes are encoded client-side via `QRCode.toDataURL` and rendered safely in a standard `<img>` element rather than raw SVG/HTML injection; unused `qrSvg` payload was removed from the API response. |
-| Firestore Access Control & Schema Rules | `firestore.rules` | Default-deny root rule, server-only writes on financial collections (`wallets` updates, `wallet_transactions`, `purchases`, `entitlements`, `payments`, `creator_earnings`, `payouts`), owner isolation on PII, and verified schema checks validated with zero `eslint` errors. |
+| API Keys & Gateway Secrets | `server/app.ts`, `.env.example` | Database, PayPal, Midtrans QRIS, Cloudflare Stream, playback signing, and webhook HMAC secrets are loaded solely from `process.env` on the server and never sent to the browser bundle. |
+| Media Path Confinement & Preview Limit | `server/app.ts`, `server/mediaLifecycle.ts` | File uploads, chunked uploads, and stream serving normalize paths with `path.resolve` and enforce strict `startsWith(baseDir + path.sep)` confinement inside `PRIVATE_MEDIA_DIR`, while `preview` playback caps segments at 300s (`402 PREVIEW_LIMIT_REACHED`). |
+| Link Import SSRF Protection | `server/videoInspector.ts` | Server-side link inspection restricts schemes to `https:`/`http:` and blocks loopback, private LAN, and cloud metadata IPs (`127.0.0.1`, `169.254.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). |
+| Authentication & Role Enforcement | `server/app.ts`, `firestore.rules` | Protected routes cryptographically verify Firebase `RS256` ID tokens (`verifyFirebaseIdToken`) and enforce verified admin/creator ownership checks alongside default-deny Firestore security rules. |
+| Parameterized SQL & Payment Atomicity | `src/db/ledgerRepository.ts`, `server/app.ts` | All PostgreSQL queries use parameterized Drizzle ORM statements, and wallet spending, payment captures, refunds, and payouts run inside atomic SQL transactions with idempotency keys and webhook signature/amount verification. |
+| Safe UI Rendering & Rate Limiting | `src/components/checkout/CheckoutModal.tsx`, `server/app.ts` | User-supplied content uses safe React text bindings (no raw HTML injection), QR codes render via data URL `<img>`, and `/api/*` endpoints apply per-IP rate limiting. |
 
 ---
 

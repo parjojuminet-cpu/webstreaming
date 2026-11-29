@@ -439,6 +439,142 @@ export function buildAssetRefFingerprint(
   return `unknown:#${shortHash}`;
 }
 
+export function buildCanonicalSourceKey(
+  rawProvider: string | undefined | null,
+  rawRef: string | undefined | null
+): string | null {
+  const { provider, assetRef } = normalizeMediaSource(rawProvider, rawRef);
+  const clean = assetRef.trim();
+  if (!clean || provider === 'unknown') {
+    return null;
+  }
+  if ((provider as string) === 'thumbnail') {
+    return null;
+  }
+
+  if (provider === 'private_storage') {
+    // Uploaded device files use content_sha256 for duplicate checks since each upload has a unique filename.
+    return null;
+  }
+
+  if (provider === 'cloudflare_stream') {
+    if (clean === 'stream-cinema' || clean === 'stream-doc') return null;
+    return `cloudflare_stream:${clean}`;
+  }
+
+  if (provider === 'youtube') {
+    const target = extractYouTubeEmbedTarget(clean);
+    return target ? `youtube:${target.canonicalRef}` : null;
+  }
+
+  if (provider === 'facebook') {
+    const fbUrl = extractFacebookVideoUrl(clean);
+    return fbUrl ? `facebook:${fbUrl.replace(/\/+$/, '').toLowerCase()}` : null;
+  }
+
+  if (provider === 'vimeo') {
+    const vimeo = extractVimeoVideoRef(clean);
+    return vimeo ? `vimeo:${vimeo.id}` : null;
+  }
+
+  if (provider === 'dailymotion') {
+    const dmId = extractDailymotionVideoId(clean);
+    return dmId ? `dailymotion:${dmId.toLowerCase()}` : null;
+  }
+
+  if (provider === 'streamable') {
+    const stId = extractStreamableId(clean);
+    return stId ? `streamable:${stId.toLowerCase()}` : null;
+  }
+
+  if (provider === 'tiktok') {
+    const tt = extractTikTokVideoInfo(clean);
+    if (!tt) return null;
+    return tt.videoId
+      ? `tiktok:${tt.videoId}`
+      : `tiktok:${tt.canonicalRef.replace(/\/+$/, '').toLowerCase()}`;
+  }
+
+  if (provider === 'x') {
+    const xInfo = extractXPostInfo(clean);
+    return xInfo ? `x:${xInfo.statusId}` : null;
+  }
+
+  if (provider === 'instagram') {
+    const ig = extractInstagramPostInfo(clean);
+    return ig ? `instagram:${ig.shortcode}` : null;
+  }
+
+  if (provider === 'google_drive') {
+    const gd =
+      extractGoogleDriveFileInfo(clean) ||
+      extractGoogleDriveFileInfo(`google_drive:${clean}`);
+    return gd ? `google_drive:${gd.id}` : null;
+  }
+
+  if (provider === 'archive_org') {
+    const ao =
+      extractArchiveOrgInfo(clean) ||
+      extractArchiveOrgInfo(`archive_org:${clean}`);
+    return ao ? `archive_org:${ao.id.toLowerCase()}` : null;
+  }
+
+  if (provider === 'twitch') {
+    const tw = extractTwitchRef(clean);
+    return tw ? `twitch:${tw.canonicalRef.toLowerCase()}` : null;
+  }
+
+  if (provider === 'rumble') {
+    const rb = extractRumbleInfo(clean);
+    return rb ? `rumble:${rb.canonicalRef.toLowerCase()}` : null;
+  }
+
+  if (provider === 'odysee') {
+    const od = extractOdyseeInfo(clean);
+    return od ? `odysee:${od.canonicalRef.toLowerCase()}` : null;
+  }
+
+  if (provider === 'loom') {
+    const lm = extractLoomInfo(clean) || extractLoomInfo(`loom:${clean}`);
+    return lm ? `loom:${lm.id}` : null;
+  }
+
+  if (provider === 'bilibili') {
+    const bb = extractBilibiliInfo(clean);
+    return bb ? `bilibili:${bb.canonicalRef.toLowerCase()}` : null;
+  }
+
+  if (provider === 'html_embed' || provider === 'direct_video') {
+    const guard = parseStrictHttpsUrl(clean, { allowBareHostname: false });
+    if (!guard.ok) return null;
+    const parsed = new URL(guard.url.toString());
+    const cleanPath =
+      parsed.pathname.length > 1 ? parsed.pathname.replace(/\/+$/, '') : parsed.pathname;
+    const filteredParams = new URLSearchParams();
+    const trackingParams = new Set([
+      'utm_source',
+      'utm_medium',
+      'utm_campaign',
+      'utm_term',
+      'utm_content',
+      'fbclid',
+      'gclid',
+      'si',
+      'ref',
+      'feature',
+    ]);
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (!trackingParams.has(k.toLowerCase())) {
+        filteredParams.append(k, v);
+      }
+    }
+    const qs = filteredParams.toString();
+    return `${provider}:${parsed.origin.toLowerCase()}${cleanPath}${qs ? `?${qs}` : ''}`;
+  }
+
+  return null;
+}
+
 const PROVIDER_DISPLAY_NAMES: Partial<Record<NormalizedMediaProvider, string>> = {
   youtube: 'YouTube',
   facebook: 'Facebook',

@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { and, desc, eq, gte, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, isNull, ne, sql } from 'drizzle-orm';
 import { db, isSqlConfigured, withSqlRetry } from './index.ts';
+import { buildCanonicalSourceKey } from '../../server/mediaLifecycle.ts';
 import {
   creatorEarnings,
+  creatorFollowers,
   creatorMedia,
   entitlements,
   idempotencyRecords,
@@ -13,6 +15,8 @@ import {
   processedWebhooks,
   purchases,
   videoDeletionJobs,
+  videoViewThrottle,
+  videoViews,
   walletTransactions,
   wallets,
 } from './schema.ts';
@@ -55,6 +59,8 @@ interface LegacyLedgerJson {
   idempotency?: Record<string, { status: number; body: unknown; createdAtMs: number }>;
   processedWebhooks?: Record<string, number>;
   creatorMedia?: Record<string, CreatorMediaBinding>;
+  videoViews?: Record<string, number>;
+  creatorFollowerIds?: Record<string, string[]>;
   platformSettings?: {
     commissionPercent: number;
     minPriceUsd: number;
@@ -229,6 +235,8 @@ const TABLE_DDL_STATEMENTS: Array<{ tableName: string; ddl: ReturnType<typeof sq
         provider TEXT NOT NULL,
         asset_ref TEXT NOT NULL,
         mime_type TEXT,
+        source_key TEXT,
+        content_sha256 TEXT,
         updated_at_iso TEXT NOT NULL
       )
     `,
@@ -267,6 +275,36 @@ const TABLE_DDL_STATEMENTS: Array<{ tableName: string; ddl: ReturnType<typeof sq
       )
     `,
   },
+  {
+    tableName: 'video_views',
+    ddl: sql`
+      CREATE TABLE IF NOT EXISTS video_views (
+        video_id TEXT PRIMARY KEY,
+        view_count INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms BIGINT NOT NULL
+      )
+    `,
+  },
+  {
+    tableName: 'video_view_throttle',
+    ddl: sql`
+      CREATE TABLE IF NOT EXISTS video_view_throttle (
+        throttle_key TEXT PRIMARY KEY,
+        last_viewed_ms BIGINT NOT NULL
+      )
+    `,
+  },
+  {
+    tableName: 'creator_followers',
+    ddl: sql`
+      CREATE TABLE IF NOT EXISTS creator_followers (
+        composite_key TEXT PRIMARY KEY,
+        creator_id TEXT NOT NULL,
+        follower_uid TEXT NOT NULL,
+        created_at_ms BIGINT NOT NULL
+      )
+    `,
+  },
 ];
 
 async function ensureSqlTablesExist(): Promise<void> {
@@ -284,9 +322,6 @@ async function ensureSqlTablesExist(): Promise<void> {
   const missingTables = TABLE_DDL_STATEMENTS.filter(
     ({ tableName }) => !existingTables.has(tableName)
   );
-  if (missingTables.length === 0) {
-    return;
-  }
 
   for (const { tableName, ddl } of missingTables) {
     try {
@@ -302,6 +337,49 @@ async function ensureSqlTablesExist(): Promise<void> {
       }
       throw err;
     }
+  }
+
+  // Ensure new duplicate-detection columns & indexes exist on creator_media
+  const colRes = await db.execute(sql`
+    SELECT column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'creator_media'
+  `);
+  const existingCols = new Set<string>(
+    ((colRes as { rows?: Array<{ column_name?: unknown }> }).rows ?? [])
+      .map((r) => String(r.column_name ?? '').trim())
+      .filter(Boolean)
+  );
+  if (!existingCols.has('source_key')) {
+    await db.execute(sql`ALTER TABLE creator_media ADD COLUMN IF NOT EXISTS source_key TEXT`);
+  }
+  if (!existingCols.has('content_sha256')) {
+    await db.execute(sql`ALTER TABLE creator_media ADD COLUMN IF NOT EXISTS content_sha256 TEXT`);
+  }
+
+  const idxRes = await db.execute(sql`
+    SELECT indexname
+    FROM pg_indexes
+    WHERE schemaname = 'public' AND tablename = 'creator_media'
+  `);
+  const existingIndexes = new Set<string>(
+    ((idxRes as { rows?: Array<{ indexname?: unknown }> }).rows ?? [])
+      .map((r) => String(r.indexname ?? '').trim())
+      .filter(Boolean)
+  );
+  if (!existingIndexes.has('idx_creator_media_source_key')) {
+    await db
+      .execute(
+        sql`CREATE INDEX IF NOT EXISTS idx_creator_media_source_key ON creator_media (source_key)`
+      )
+      .catch(() => {});
+  }
+  if (!existingIndexes.has('idx_creator_media_content_sha256')) {
+    await db
+      .execute(
+        sql`CREATE INDEX IF NOT EXISTS idx_creator_media_content_sha256 ON creator_media (content_sha256)`
+      )
+      .catch(() => {});
   }
 }
 
@@ -324,6 +402,23 @@ async function ensureLegacyLedgerMigrated(): Promise<void> {
               minPriceIdr: 29000,
             })
             .onConflictDoNothing();
+
+          // Backfill canonical source_key on any existing creator_media rows missing it
+          const unindexedMedia = await db
+            .select()
+            .from(creatorMedia)
+            .where(
+              and(ne(creatorMedia.provider, 'thumbnail'), isNull(creatorMedia.sourceKey))
+            );
+          for (const row of unindexedMedia) {
+            const computedKey = buildCanonicalSourceKey(row.provider, row.assetRef);
+            if (computedKey) {
+              await db
+                .update(creatorMedia)
+                .set({ sourceKey: computedKey })
+                .where(eq(creatorMedia.videoId, row.videoId));
+            }
+          }
         });
 
         if (!fs.existsSync(LEGACY_LEDGER_FILE)) return;
@@ -497,6 +592,38 @@ async function ensureLegacyLedgerMigrated(): Promise<void> {
               })
               .onConflictDoNothing();
           }
+
+          for (const [videoId, count] of Object.entries(parsed.videoViews ?? {})) {
+            const safeCount = Math.max(0, Math.floor(Number(count) || 0));
+            if (safeCount > 0) {
+              await tx
+                .insert(videoViews)
+                .values({
+                  videoId,
+                  viewCount: safeCount,
+                  updatedAtMs: Date.now(),
+                })
+                .onConflictDoNothing();
+            }
+          }
+
+          for (const [creatorId, followerList] of Object.entries(
+            parsed.creatorFollowerIds ?? {}
+          )) {
+            if (!Array.isArray(followerList)) continue;
+            for (const followerUid of followerList) {
+              if (!followerUid || typeof followerUid !== 'string') continue;
+              await tx
+                .insert(creatorFollowers)
+                .values({
+                  compositeKey: `${creatorId}::${followerUid}`,
+                  creatorId,
+                  followerUid,
+                  createdAtMs: Date.now(),
+                })
+                .onConflictDoNothing();
+            }
+          }
         });
       } catch (err) {
         console.error('Legacy ledger migration warning:', err);
@@ -604,6 +731,16 @@ function makeIdemKey(scope: string, userId: string, key: string): string {
 export async function upsertCreatorMediaSql(binding: CreatorMediaBinding): Promise<void> {
   try {
     await ensureLegacyLedgerMigrated();
+    const resolvedSourceKey =
+      binding.sourceKey !== undefined
+        ? binding.sourceKey
+        : buildCanonicalSourceKey(binding.provider, binding.assetRef);
+    const normalizedSha =
+      typeof binding.contentSha256 === 'string' &&
+      /^[a-f0-9]{64}$/i.test(binding.contentSha256.trim())
+        ? binding.contentSha256.trim().toLowerCase()
+        : undefined;
+
     await withSqlRetry('upsertCreatorMediaSql', () =>
       db
         .insert(creatorMedia)
@@ -613,6 +750,8 @@ export async function upsertCreatorMediaSql(binding: CreatorMediaBinding): Promi
           provider: binding.provider,
           assetRef: binding.assetRef,
           mimeType: binding.mimeType ?? null,
+          sourceKey: resolvedSourceKey ?? null,
+          contentSha256: normalizedSha ?? null,
           updatedAtIso: binding.updatedAtIso,
         })
         .onConflictDoUpdate({
@@ -622,6 +761,8 @@ export async function upsertCreatorMediaSql(binding: CreatorMediaBinding): Promi
             provider: binding.provider,
             assetRef: binding.assetRef,
             mimeType: binding.mimeType ?? null,
+            sourceKey: resolvedSourceKey ?? null,
+            ...(normalizedSha ? { contentSha256: normalizedSha } : {}),
             updatedAtIso: binding.updatedAtIso,
           },
         })
@@ -630,6 +771,86 @@ export async function upsertCreatorMediaSql(binding: CreatorMediaBinding): Promi
     console.error('upsertCreatorMediaSql failed:', error);
     throw new Error('Failed to persist creator media reference.', { cause: error });
   }
+}
+
+export interface DuplicateCreatorMediaMatch {
+  videoId: string;
+  creatorId: string;
+  provider: string;
+  matchedBy: 'source' | 'file_hash';
+}
+
+export async function findDuplicateCreatorMediaSql(input: {
+  sourceKey?: string | null;
+  contentSha256?: string | null;
+  excludeVideoId?: string | null;
+}): Promise<DuplicateCreatorMediaMatch | null> {
+  if (!isSqlConfigured()) return null;
+  await ensureLegacyLedgerMigrated();
+
+  const cleanHash =
+    typeof input.contentSha256 === 'string' &&
+    /^[a-f0-9]{64}$/i.test(input.contentSha256.trim())
+      ? input.contentSha256.trim().toLowerCase()
+      : null;
+  const cleanSourceKey =
+    typeof input.sourceKey === 'string' && input.sourceKey.trim().length > 0
+      ? input.sourceKey.trim()
+      : null;
+
+  if (!cleanHash && !cleanSourceKey) {
+    return null;
+  }
+
+  return withSqlRetry('findDuplicateCreatorMediaSql', async () => {
+    if (cleanHash) {
+      const hashRows = await db
+        .select()
+        .from(creatorMedia)
+        .where(
+          and(
+            ne(creatorMedia.provider, 'thumbnail'),
+            eq(creatorMedia.contentSha256, cleanHash)
+          )
+        );
+      const match = hashRows.find(
+        (r) => !input.excludeVideoId || r.videoId !== input.excludeVideoId
+      );
+      if (match) {
+        return {
+          videoId: match.videoId,
+          creatorId: match.creatorId,
+          provider: match.provider,
+          matchedBy: 'file_hash' as const,
+        };
+      }
+    }
+
+    if (cleanSourceKey) {
+      const sourceRows = await db
+        .select()
+        .from(creatorMedia)
+        .where(
+          and(
+            ne(creatorMedia.provider, 'thumbnail'),
+            eq(creatorMedia.sourceKey, cleanSourceKey)
+          )
+        );
+      const match = sourceRows.find(
+        (r) => !input.excludeVideoId || r.videoId !== input.excludeVideoId
+      );
+      if (match) {
+        return {
+          videoId: match.videoId,
+          creatorId: match.creatorId,
+          provider: match.provider,
+          matchedBy: 'source' as const,
+        };
+      }
+    }
+
+    return null;
+  });
 }
 
 export async function saveThumbnailAssetSql(input: {
@@ -2439,6 +2660,7 @@ export async function deleteCreatorMediaByVideoIdSql(
     .delete(creatorMedia)
     .where(eq(creatorMedia.videoId, videoId))
     .returning();
+  await db.delete(videoViews).where(eq(videoViews.videoId, videoId)).catch(() => {});
   return { deletedCount: deleted.length };
 }
 
@@ -2451,5 +2673,134 @@ export async function deleteThumbnailAssetSql(
     .where(and(eq(creatorMedia.videoId, key), eq(creatorMedia.provider, 'thumbnail')))
     .returning();
   return { deletedCount: deleted.length };
+}
+
+const VIEW_THROTTLE_WINDOW_MS = 10 * 60 * 1000;
+
+export async function getPublicMetricsSnapshotSql(): Promise<{
+  videoViews: Record<string, number>;
+  creatorFollowers: Record<string, number>;
+}> {
+  await ensureLegacyLedgerMigrated();
+  const [viewRows, followerAggRows] = await withSqlRetry(
+    'getPublicMetricsSnapshotSql',
+    () =>
+      Promise.all([
+        db.select().from(videoViews),
+        db
+          .select({
+            creatorId: creatorFollowers.creatorId,
+            followerCount: sql<number>`count(*)::int`,
+          })
+          .from(creatorFollowers)
+          .groupBy(creatorFollowers.creatorId),
+      ])
+  );
+
+  const viewsMap: Record<string, number> = {};
+  for (const row of viewRows) {
+    viewsMap[row.videoId] = Math.max(0, Number(row.viewCount) || 0);
+  }
+
+  const followersMap: Record<string, number> = {};
+  for (const row of followerAggRows) {
+    followersMap[row.creatorId] = Math.max(0, Number(row.followerCount) || 0);
+  }
+
+  return {
+    videoViews: viewsMap,
+    creatorFollowers: followersMap,
+  };
+}
+
+export async function recordVideoViewOnceSql(
+  viewerKey: string,
+  videoId: string
+): Promise<{ viewCount: number; counted: boolean }> {
+  await ensureLegacyLedgerMigrated();
+  const now = Date.now();
+  const throttleKey = `${viewerKey}:${videoId}`.slice(0, 180);
+
+  return withSqlRetry('recordVideoViewOnceSql', () =>
+    db.transaction(async (tx) => {
+      const existingThrottle = await tx
+        .select()
+        .from(videoViewThrottle)
+        .where(eq(videoViewThrottle.throttleKey, throttleKey));
+      const lastViewedMs = existingThrottle[0]?.lastViewedMs ?? 0;
+
+      if (now - lastViewedMs < VIEW_THROTTLE_WINDOW_MS) {
+        const currentViewRow = await tx
+          .select()
+          .from(videoViews)
+          .where(eq(videoViews.videoId, videoId));
+        return {
+          viewCount: Math.max(0, currentViewRow[0]?.viewCount ?? 0),
+          counted: false,
+        };
+      }
+
+      await tx
+        .insert(videoViewThrottle)
+        .values({ throttleKey, lastViewedMs: now })
+        .onConflictDoUpdate({
+          target: videoViewThrottle.throttleKey,
+          set: { lastViewedMs: now },
+        });
+
+      const updated = await tx
+        .insert(videoViews)
+        .values({ videoId, viewCount: 1, updatedAtMs: now })
+        .onConflictDoUpdate({
+          target: videoViews.videoId,
+          set: {
+            viewCount: sql`${videoViews.viewCount} + 1`,
+            updatedAtMs: now,
+          },
+        })
+        .returning();
+
+      return {
+        viewCount: Math.max(1, updated[0]?.viewCount ?? 1),
+        counted: true,
+      };
+    })
+  );
+}
+
+export async function syncCreatorFollowSql(
+  uid: string,
+  creatorId: string,
+  following: boolean
+): Promise<number> {
+  await ensureLegacyLedgerMigrated();
+  const now = Date.now();
+  const compositeKey = `${creatorId}::${uid}`;
+
+  return withSqlRetry('syncCreatorFollowSql', () =>
+    db.transaction(async (tx) => {
+      if (following) {
+        await tx
+          .insert(creatorFollowers)
+          .values({
+            compositeKey,
+            creatorId,
+            followerUid: uid,
+            createdAtMs: now,
+          })
+          .onConflictDoNothing();
+      } else {
+        await tx
+          .delete(creatorFollowers)
+          .where(eq(creatorFollowers.compositeKey, compositeKey));
+      }
+
+      const countRows = await tx
+        .select({ followerCount: sql<number>`count(*)::int` })
+        .from(creatorFollowers)
+        .where(eq(creatorFollowers.creatorId, creatorId));
+      return Math.max(0, Number(countRows[0]?.followerCount) || 0);
+    })
+  );
 }
 
