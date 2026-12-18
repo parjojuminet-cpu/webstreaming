@@ -240,10 +240,30 @@ const BOOTSTRAPPED_ADMIN_EMAIL = 'parjojuminet@gmail.com';
 const PREVIEW_MAX_SEGMENT_INDEX = 29; // 30 segments * 10s = 300s (5 minutes)
 const FULL_MAX_SEGMENT_INDEX = 35; // 36 segments * 10s = 360s demo master
 
-const PLAYBACK_SECRET =
-  process.env.PLAYBACK_TOKEN_SECRET && process.env.PLAYBACK_TOKEN_SECRET.length >= 16
-    ? process.env.PLAYBACK_TOKEN_SECRET
-    : crypto.randomBytes(32).toString('hex');
+const PLAYBACK_SECRET = (() => {
+  if (process.env.PLAYBACK_TOKEN_SECRET && process.env.PLAYBACK_TOKEN_SECRET.length >= 16) {
+    return process.env.PLAYBACK_TOKEN_SECRET;
+  }
+  const persistentSeed = [
+    process.env.DATABASE_URL,
+    process.env.MIDTRANS_SERVER_KEY,
+    process.env.PAYPAL_CLIENT_SECRET,
+    process.env.CLOUDFLARE_API_TOKEN,
+    process.env.CLOUDFLARE_STREAM_SIGNING_PRIVATE_KEY,
+    process.env.VERCEL_PROJECT_ID,
+    firebaseConfig.projectId,
+    firebaseConfig.firestoreDatabaseId,
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .join('|');
+  if (persistentSeed.length >= 16) {
+    return crypto
+      .createHash('sha256')
+      .update(`deloken-playback-key:${persistentSeed}`)
+      .digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+})();
 
 const PRIVATE_MEDIA_DIR =
   process.env.VERCEL === '1'
@@ -3492,11 +3512,28 @@ export function createApiApp(): Express {
         ? req.headers.range
         : undefined;
 
+    const targetHostname = urlGuard.url.hostname.toLowerCase();
+    let cdnReferer: string | undefined;
+    if (targetHostname.endsWith('.fbcdn.net') || targetHostname.endsWith('.facebook.com')) {
+      cdnReferer = 'https://www.facebook.com/';
+    } else if (targetHostname.endsWith('.cdninstagram.com') || targetHostname.endsWith('.instagram.com')) {
+      cdnReferer = 'https://www.instagram.com/';
+    } else if (targetHostname.endsWith('.tiktokcdn.com') || targetHostname.endsWith('.tikwm.com')) {
+      cdnReferer = 'https://www.tiktok.com/';
+    } else if (targetHostname.endsWith('.twimg.com')) {
+      cdnReferer = 'https://x.com/';
+    } else if (targetHostname.endsWith('.vimeocdn.com') || targetHostname.endsWith('.vimeo.com')) {
+      cdnReferer = 'https://vimeo.com/';
+    }
+
     try {
       const { response: upstream } = await safePublicFetch(urlGuard.url.toString(), {
         method: 'GET',
         headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
           Accept: 'video/*,application/octet-stream;q=0.9,*/*;q=0.5',
+          ...(cdnReferer ? { Referer: cdnReferer } : {}),
           ...(incomingRange ? { Range: incomingRange } : {}),
         },
         timeoutMs: 25000,

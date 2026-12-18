@@ -1627,9 +1627,23 @@ export async function extractDownloadableMediaFromUrl(
 
       const html = (await readCappedTextSnippet(response, MAX_EXTRACTION_HTML_BYTES)).text;
       const meta = extractHtmlVideoMetadataAndCandidates(html, finalUrl);
-      const fileCandidates = meta.directUrls.filter(
-        (u: string) => !/\.(?:m3u8|mpd)(?:[?#]|$)/i.test(u)
-      );
+      const fileCandidates = meta.directUrls.filter((u: string) => {
+        if (/\.(?:m3u8|mpd)(?:[?#]|$)/i.test(u)) return false;
+        try {
+          const parsedCandidate = new URL(u);
+          const parsedBase = new URL(finalUrl);
+          if (
+            parsedCandidate.hostname === parsedBase.hostname &&
+            parsedCandidate.pathname === parsedBase.pathname &&
+            !inferDirectFormatFromUrl(parsedCandidate)
+          ) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+        return true;
+      });
       if (fileCandidates.length > 0) {
         const variants: ExtractedDownloadVariant[] = fileCandidates
           .slice(0, 4)

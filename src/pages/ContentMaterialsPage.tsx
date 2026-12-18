@@ -135,7 +135,16 @@ export const ContentMaterialsPage: React.FC<ContentMaterialsPageProps> = ({
   const [resolvedCatalogMap, setResolvedCatalogMap] = useState<
     Record<string, MaterialExtractionResponse>
   >({});
-  const [startedDownloadIds, setStartedDownloadIds] = useState<Record<string, boolean>>({});
+  const [downloadStates, setDownloadStates] = useState<
+    Record<
+      string,
+      {
+        status: 'idle' | 'downloading' | 'done' | 'error';
+        progressPct: number | null;
+        errorMsg?: string;
+      }
+    >
+  >({});
 
   useEffect(() => {
     if (!firebaseUser) {
@@ -254,15 +263,156 @@ export const ContentMaterialsPage: React.FC<ContentMaterialsPageProps> = ({
     }
   };
 
-  const markDownloadStarted = (variantKey: string) => {
-    setStartedDownloadIds((prev) => ({ ...prev, [variantKey]: true }));
-    window.setTimeout(() => {
-      setStartedDownloadIds((prev) => {
-        const next = { ...prev };
-        delete next[variantKey];
-        return next;
+  const triggerBrowserSave = (href: string, filename: string, newTab = false) => {
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = filename;
+    if (newTab) {
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+    }
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const handleSaveVariantToDevice = async (
+    variant: MaterialDownloadVariant,
+    variantKey: string
+  ) => {
+    setDownloadStates((prev) => ({
+      ...prev,
+      [variantKey]: { status: 'downloading', progressPct: 0 },
+    }));
+
+    const CHUNK_SIZE = 3 * 1024 * 1024; // 3 MB per request (safely below Vercel 4.5MB serverless limit)
+    const MAX_BROWSER_BLOB_BYTES = 95 * 1024 * 1024;
+
+    try {
+      const firstRes = await fetch(variant.downloadUrl, {
+        headers: { Range: `bytes=0-${CHUNK_SIZE - 1}` },
       });
-    }, 3500);
+
+      const firstType = (firstRes.headers.get('content-type') || '').toLowerCase();
+      if (!firstRes.ok || firstType.includes('application/json') || firstType.startsWith('text/html')) {
+        const errPayload = (await firstRes.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(
+          errPayload?.error ||
+            (locale === 'id'
+              ? `Server mengembalikan status ${firstRes.status} saat mengunduh.`
+              : `Download failed with status ${firstRes.status}.`)
+        );
+      }
+
+      const contentType =
+        firstType.split(';')[0].trim() || variant.mimeType || 'video/mp4';
+      const chunks: BlobPart[] = [];
+
+      if (firstRes.status === 206) {
+        const contentRange = firstRes.headers.get('content-range') || '';
+        const rangeMatch = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(contentRange);
+        const firstBuf = await firstRes.arrayBuffer();
+        chunks.push(firstBuf);
+
+        const totalBytes =
+          rangeMatch && rangeMatch[3] !== '*' ? Number(rangeMatch[3]) : null;
+
+        if (totalBytes && totalBytes > MAX_BROWSER_BLOB_BYTES) {
+          if (isSafeHttpsHref(variant.directUrl)) {
+            triggerBrowserSave(variant.directUrl, variant.filename, true);
+            setDownloadStates((prev) => ({
+              ...prev,
+              [variantKey]: { status: 'done', progressPct: 100 },
+            }));
+            return;
+          }
+          triggerBrowserSave(variant.downloadUrl, variant.filename, false);
+          setDownloadStates((prev) => ({
+            ...prev,
+            [variantKey]: { status: 'done', progressPct: 100 },
+          }));
+          return;
+        }
+
+        let offset = firstBuf.byteLength;
+        if (totalBytes && totalBytes > 0) {
+          setDownloadStates((prev) => ({
+            ...prev,
+            [variantKey]: {
+              status: 'downloading',
+              progressPct: Math.min(99, Math.round((offset / totalBytes) * 100)),
+            },
+          }));
+        }
+
+        while (totalBytes ? offset < totalBytes : firstBuf.byteLength === CHUNK_SIZE) {
+          const end = totalBytes
+            ? Math.min(totalBytes - 1, offset + CHUNK_SIZE - 1)
+            : offset + CHUNK_SIZE - 1;
+          const nextRes = await fetch(variant.downloadUrl, {
+            headers: { Range: `bytes=${offset}-${end}` },
+          });
+          if (!nextRes.ok) {
+            throw new Error(
+              locale === 'id'
+                ? 'Koneksi terputus saat mengunduh bagian video.'
+                : 'Connection interrupted while downloading video chunk.'
+            );
+          }
+          const nextBuf = await nextRes.arrayBuffer();
+          if (nextBuf.byteLength === 0) break;
+          chunks.push(nextBuf);
+          offset += nextBuf.byteLength;
+
+          if (totalBytes && totalBytes > 0) {
+            setDownloadStates((prev) => ({
+              ...prev,
+              [variantKey]: {
+                status: 'downloading',
+                progressPct: Math.min(99, Math.round((offset / totalBytes) * 100)),
+              },
+            }));
+          }
+          if (nextBuf.byteLength < CHUNK_SIZE && (!totalBytes || offset >= totalBytes)) {
+            break;
+          }
+        }
+      } else {
+        const fullBuf = await firstRes.arrayBuffer();
+        chunks.push(fullBuf);
+      }
+
+      const blob = new Blob(chunks, { type: contentType });
+      const objectUrl = URL.createObjectURL(blob);
+      triggerBrowserSave(objectUrl, variant.filename, false);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
+
+      setDownloadStates((prev) => ({
+        ...prev,
+        [variantKey]: { status: 'done', progressPct: 100 },
+      }));
+      window.setTimeout(() => {
+        setDownloadStates((prev) => {
+          const next = { ...prev };
+          if (next[variantKey]?.status === 'done') {
+            delete next[variantKey];
+          }
+          return next;
+        });
+      }, 4000);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : locale === 'id'
+          ? 'Gagal menyimpan file ke perangkat.'
+          : 'Failed to save file to device.';
+      setDownloadStates((prev) => ({
+        ...prev,
+        [variantKey]: { status: 'error', progressPct: null, errorMsg: msg },
+      }));
+    }
   };
 
   const filteredCatalog = useMemo(() => {
@@ -296,65 +446,101 @@ export const ContentMaterialsPage: React.FC<ContentMaterialsPageProps> = ({
       {variants.map((variant) => {
         const itemKey = `${keyPrefix}-${variant.id}`;
         const sizeLabel = formatFileSize(variant.sizeBytes);
-        const downloadedRecently = Boolean(startedDownloadIds[itemKey]);
+        const dlState = downloadStates[itemKey];
+        const isDownloading = dlState?.status === 'downloading';
+        const isDone = dlState?.status === 'done';
+        const isError = dlState?.status === 'error';
         return (
-          <div
-            key={variant.id}
-            className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3"
-          >
-            <div className="min-w-0 space-y-0.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                  {variant.label}
-                </span>
-                {variant.recommended && (
-                  <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                    {locale === 'id' ? 'Disarankan' : 'Recommended'}
+          <div key={variant.id} className="px-4 py-3 space-y-2.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                    {variant.label}
                   </span>
+                  {variant.recommended && (
+                    <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                      {locale === 'id' ? 'Disarankan' : 'Recommended'}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                  {variant.quality} · {variant.format.toUpperCase()}
+                  {sizeLabel ? ` · ${sizeLabel}` : ''}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  disabled={isDownloading}
+                  isLoading={isDownloading}
+                  leftIcon={
+                    isDone ? (
+                      <CheckCircle2 className="w-4 h-4" />
+                    ) : (
+                      <Download className="w-4 h-4" />
+                    )
+                  }
+                  onClick={() => void handleSaveVariantToDevice(variant, itemKey)}
+                >
+                  {isDownloading
+                    ? dlState?.progressPct && dlState.progressPct > 0
+                      ? `${locale === 'id' ? 'Menyimpan' : 'Saving'} ${dlState.progressPct}%`
+                      : locale === 'id'
+                      ? 'Mengunduh...'
+                      : 'Downloading...'
+                    : isDone
+                    ? locale === 'id'
+                      ? 'Tersimpan di Perangkat'
+                      : 'Saved to Device'
+                    : locale === 'id'
+                    ? 'Simpan ke Perangkat'
+                    : 'Save to Device'}
+                </Button>
+
+                {isSafeHttpsHref(variant.directUrl) && (
+                  <a
+                    href={variant.directUrl}
+                    download={variant.filename}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[44px] sm:min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{locale === 'id' ? 'Tautan Langsung' : 'Direct Link'}</span>
+                  </a>
                 )}
               </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                {variant.quality} · {variant.format.toUpperCase()}
-                {sizeLabel ? ` · ${sizeLabel}` : ''}
-              </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <a
-                href={variant.downloadUrl}
-                download={variant.filename}
-                onClick={() => markDownloadStarted(itemKey)}
-                className="min-h-[44px] sm:min-h-[38px] inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold transition-colors shadow-xs"
+            {isError && dlState?.errorMsg && (
+              <div
+                role="alert"
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 text-xs text-rose-800 dark:text-rose-200"
               >
-                {downloadedRecently ? (
-                  <>
-                    <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{dlState.errorMsg}</span>
+                </span>
+                {isSafeHttpsHref(variant.directUrl) && (
+                  <a
+                    href={variant.directUrl}
+                    download={variant.filename}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-semibold underline shrink-0"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>
-                      {locale === 'id' ? 'Unduhan Dimulai' : 'Download Started'}
+                      {locale === 'id' ? 'Coba Unduh Langsung' : 'Try Direct Download'}
                     </span>
-                  </>
-                ) : (
-                  <>
-                    <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    <span>
-                      {locale === 'id' ? 'Simpan ke Perangkat' : 'Save to Device'}
-                    </span>
-                  </>
+                  </a>
                 )}
-              </a>
-
-              {isSafeHttpsHref(variant.directUrl) && (
-                <a
-                  href={variant.directUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="min-h-[44px] sm:min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                >
-                  <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  <span>{locale === 'id' ? 'Sumber' : 'Source'}</span>
-                </a>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         );
       })}
