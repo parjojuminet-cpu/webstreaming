@@ -140,77 +140,271 @@ function extractRegexHttpsMatches(
   return Array.from(new Set(results));
 }
 
-async function extractFacebookVariants(rawUrl: string): Promise<MediaExtractionOutcome> {
-  let canonical = extractFacebookVideoUrl(rawUrl) || rawUrl;
-  let resolvedUrl = canonical;
+const MAX_FACEBOOK_HTML_BYTES = 2_500 * 1024;
 
-  // Resolve fb.watch / /share/v/ / /share/r/ redirects first
+function isAllowedFacebookMediaHost(urlStr: string): boolean {
   try {
-    const probe = await safePublicFetch(canonical, {
-      method: 'GET',
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0',
-        Accept: 'text/html,application/xhtml+xml',
-        'Accept-Language': 'en-US,en;q=0.9',
-      },
-      timeoutMs: 6500,
-    });
-    if (probe.finalUrl && extractFacebookVideoUrl(probe.finalUrl)) {
-      resolvedUrl = extractFacebookVideoUrl(probe.finalUrl) || probe.finalUrl;
-    }
-    const pageHtml = (await readCappedTextSnippet(probe.response, MAX_EXTRACTION_HTML_BYTES)).text;
-    const pageMeta = extractHtmlVideoMetadataAndCandidates(pageHtml, resolvedUrl);
+    const host = new URL(urlStr).hostname.toLowerCase();
+    return (
+      host.endsWith('.fbcdn.net') ||
+      host.endsWith('.facebook.com') ||
+      host.endsWith('.fbsbx.com')
+    );
+  } catch {
+    return false;
+  }
+}
 
-    const pluginUrl = `https://www.facebook.com/plugins/video.php?href=${encodeURIComponent(
-      resolvedUrl
-    )}&show_text=false&autoplay=true`;
-    let pluginHtml = '';
+function discoverConcreteFacebookUrl(html: string, currentUrl: string): string | null {
+  try {
+    const parsedCurrent = new URL(currentUrl);
+    if (parsedCurrent.pathname.startsWith('/login')) {
+      const nextParam = parsedCurrent.searchParams.get('next');
+      if (nextParam) {
+        const nextFb = extractFacebookVideoUrl(nextParam);
+        if (nextFb && !nextFb.includes('/share/')) return nextFb;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const candidateUrls: string[] = [];
+  const rxList = [
+    /<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"'\s;]+)/gi,
+    /<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/gi,
+    /<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']/gi,
+    /"(?:canonical_url|permalink_url|shareable_url|url)"\s*:\s*"(https:[^"]*facebook\.com[^"]+)"/gi,
+    /href=["'](https:\/\/(?:www|m)\.facebook\.com\/(?:reel\/[a-zA-Z0-9_-]+|watch\/?\?v=[0-9]+|[^"']+\/videos\/[0-9]+))["']/gi,
+  ];
+  for (const rx of rxList) {
+    rx.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = rx.exec(html)) !== null) {
+      const raw = parseJsonEscapedString(m[1]) ?? decodeHtmlEntities(m[1]);
+      const normalized = extractFacebookVideoUrl(raw);
+      if (normalized && !normalized.includes('/share/') && !normalized.includes('fb.watch')) {
+        candidateUrls.push(normalized);
+      }
+    }
+  }
+
+  if (candidateUrls.length > 0) {
+    return candidateUrls[0];
+  }
+
+  const vidMatch =
+    /"(?:video_id|videoId|share_fbid|story_fbid)"\s*:\s*"([0-9]{8,25})"/.exec(html) ||
+    /"(?:media_id|target_id)"\s*:\s*"([0-9]{8,25})"/.exec(html) ||
+    /\/videos\/([0-9]{8,25})\b/.exec(html);
+  if (vidMatch?.[1]) {
+    return `https://www.facebook.com/watch/?v=${vidMatch[1]}`;
+  }
+
+  return null;
+}
+
+function extractFacebookStreamsFromHtml(
+  html: string,
+  baseUrl: string
+): { hd: string[]; sd: string[] } {
+  const hd = extractRegexHttpsMatches(
+    html,
+    [
+      /"hd_src_no_ratelimit"\s*:\s*"(https:[^"]+)"/g,
+      /"hd_src"\s*:\s*"(https:[^"]+)"/g,
+      /"browser_native_hd_url"\s*:\s*"(https:[^"]+)"/g,
+      /"playable_url_quality_hd"\s*:\s*"(https:[^"]+)"/g,
+      /\bhd_src\s*:\s*"(https:[^"]+)"/g,
+    ],
+    baseUrl
+  ).filter(isAllowedFacebookMediaHost);
+
+  const sdRaw = extractRegexHttpsMatches(
+    html,
+    [
+      /"sd_src_no_ratelimit"\s*:\s*"(https:[^"]+)"/g,
+      /"sd_src"\s*:\s*"(https:[^"]+)"/g,
+      /"browser_native_sd_url"\s*:\s*"(https:[^"]+)"/g,
+      /"playable_url"\s*:\s*"(https:[^"]+)"/g,
+      /\bsd_src\s*:\s*"(https:[^"]+)"/g,
+      /<meta[^>]+property=["']og:video(?::url|:secure_url)?["'][^>]+content=["'](https:[^"']+)["']/gi,
+    ],
+    baseUrl
+  ).filter(isAllowedFacebookMediaHost);
+
+  // Also check /video_redirect/?src=... on mobile responses
+  const redirRx = /\/video_redirect\/\?src=([^"&\s<>]+)/gi;
+  let rm: RegExpExecArray | null;
+  while ((rm = redirRx.exec(html)) !== null) {
     try {
-      const pluginRes = await safePublicFetch(pluginUrl, {
-        method: 'GET',
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0',
-          'Accept-Language': 'en-US,en;q=0.9',
-        },
-        timeoutMs: 6500,
-      });
-      if (pluginRes.response.ok) {
-        pluginHtml = (await readCappedTextSnippet(pluginRes.response, MAX_EXTRACTION_HTML_BYTES)).text;
+      const decoded = decodeURIComponent(rm[1]);
+      const safe = cleanMediaCandidateUrl(decoded, baseUrl);
+      if (safe && isAllowedFacebookMediaHost(safe)) {
+        sdRaw.push(safe);
       }
     } catch {
-      // Fallback to pageHtml only
+      // ignore malformed redirect param
+    }
+  }
+
+  return {
+    hd: Array.from(new Set(hd)),
+    sd: Array.from(new Set(sdRaw)),
+  };
+}
+
+async function extractFacebookVariants(rawUrl: string): Promise<MediaExtractionOutcome> {
+  const canonical = extractFacebookVideoUrl(rawUrl) || rawUrl;
+  let resolvedUrl = canonical;
+
+  const collectedHd: string[] = [];
+  const collectedSd: string[] = [];
+  let bestTitle: string | undefined;
+  let bestThumb: string | undefined;
+
+  const absorbHtml = (html: string, sourceUrl: string) => {
+    const streams = extractFacebookStreamsFromHtml(html, sourceUrl);
+    collectedHd.push(...streams.hd);
+    collectedSd.push(...streams.sd);
+    const meta = extractHtmlVideoMetadataAndCandidates(html, sourceUrl);
+    if (
+      meta.title &&
+      meta.title.toLowerCase() !== 'facebook' &&
+      !meta.title.toLowerCase().includes('log in or sign up')
+    ) {
+      bestTitle = bestTitle || meta.title;
+    }
+    if (!bestThumb && meta.thumbnailUrl) {
+      bestThumb = meta.thumbnailUrl;
+    }
+  };
+
+  try {
+    // Stage 1: Fetch original / share URL with full browser navigation headers & 2.5MB cap
+    const desktopHeaders: Record<string, string> = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      Accept:
+        'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9,id;q=0.8',
+      'Sec-Fetch-Dest': 'document',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Site': 'none',
+      'Sec-Fetch-User': '?1',
+      'Upgrade-Insecure-Requests': '1',
+    };
+
+    try {
+      const probe = await safePublicFetch(canonical, {
+        method: 'GET',
+        headers: desktopHeaders,
+        timeoutMs: 8500,
+      });
+      if (probe.finalUrl) {
+        const fbFinal = extractFacebookVideoUrl(probe.finalUrl);
+        if (fbFinal && !fbFinal.includes('/share/')) {
+          resolvedUrl = fbFinal;
+        }
+      }
+      const pageHtml = (await readCappedTextSnippet(probe.response, MAX_FACEBOOK_HTML_BYTES)).text;
+      const discovered = discoverConcreteFacebookUrl(pageHtml, probe.finalUrl || canonical);
+      if (discovered) {
+        resolvedUrl = discovered;
+      }
+      absorbHtml(pageHtml, resolvedUrl);
+    } catch {
+      // Continue to plugin & crawler stages
     }
 
-    const combinedHtml = `${pluginHtml}\n${pageHtml}`;
-    const hdCandidates = extractRegexHttpsMatches(
-      combinedHtml,
-      [
-        /"hd_src_no_ratelimit"\s*:\s*"(https:[^"]+)"/g,
-        /"hd_src"\s*:\s*"(https:[^"]+)"/g,
-        /"browser_native_hd_url"\s*:\s*"(https:[^"]+)"/g,
-        /"playable_url_quality_hd"\s*:\s*"(https:[^"]+)"/g,
-      ],
-      resolvedUrl
-    ).filter((u) => {
-      const host = new URL(u).hostname.toLowerCase();
-      return host.endsWith('.fbcdn.net') || host.endsWith('.facebook.com');
-    });
+    // Stage 2: Probe plugins/video.php (works cleanly for concrete /watch /reel /videos URLs)
+    if (collectedHd.length === 0 && !resolvedUrl.includes('/share/')) {
+      try {
+        const pluginUrl = `https://www.facebook.com/plugins/video.php?href=${encodeURIComponent(
+          resolvedUrl
+        )}&show_text=false&autoplay=true`;
+        const pluginRes = await safePublicFetch(pluginUrl, {
+          method: 'GET',
+          headers: desktopHeaders,
+          timeoutMs: 7000,
+        });
+        if (pluginRes.response.ok) {
+          const pluginHtml = (
+            await readCappedTextSnippet(pluginRes.response, MAX_FACEBOOK_HTML_BYTES)
+          ).text;
+          absorbHtml(pluginHtml, pluginUrl);
+        }
+      } catch {
+        // Continue to Stage 3
+      }
+    }
 
-    const sdCandidates = extractRegexHttpsMatches(
-      combinedHtml,
-      [
-        /"sd_src_no_ratelimit"\s*:\s*"(https:[^"]+)"/g,
-        /"sd_src"\s*:\s*"(https:[^"]+)"/g,
-        /"browser_native_sd_url"\s*:\s*"(https:[^"]+)"/g,
-        /"playable_url"\s*:\s*"(https:[^"]+)"/g,
-      ],
-      resolvedUrl
-    ).filter((u) => {
-      const host = new URL(u).hostname.toLowerCase();
-      return host.endsWith('.fbcdn.net') || host.endsWith('.facebook.com');
-    });
+    // Stage 3: Probe with facebookexternalhit/1.1 (Facebook crawler UA resolves shortlinks & returns SSR JSON)
+    if (collectedHd.length === 0 || collectedSd.length === 0) {
+      const crawlerTargets = Array.from(new Set([resolvedUrl, canonical]));
+      for (const target of crawlerTargets) {
+        try {
+          const extRes = await safePublicFetch(target, {
+            method: 'GET',
+            headers: {
+              'User-Agent':
+                'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+              Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              'Accept-Language': 'en-US,en;q=0.9',
+            },
+            timeoutMs: 7500,
+          });
+          const extFinalFb = extractFacebookVideoUrl(extRes.finalUrl);
+          if (extFinalFb && !extFinalFb.includes('/share/')) {
+            resolvedUrl = extFinalFb;
+          }
+          const extHtml = (
+            await readCappedTextSnippet(extRes.response, MAX_FACEBOOK_HTML_BYTES)
+          ).text;
+          const discoveredFromExt = discoverConcreteFacebookUrl(
+            extHtml,
+            extRes.finalUrl || target
+          );
+          if (discoveredFromExt) {
+            resolvedUrl = discoveredFromExt;
+          }
+          absorbHtml(extHtml, resolvedUrl);
+          if (collectedHd.length > 0 && collectedSd.length > 0) break;
+        } catch {
+          // try next target
+        }
+      }
+
+      // If Stage 3 discovered a concrete URL we hadn't tried in plugins/video.php yet, try it once now
+      if (
+        collectedHd.length === 0 &&
+        collectedSd.length === 0 &&
+        !resolvedUrl.includes('/share/') &&
+        !resolvedUrl.includes('fb.watch')
+      ) {
+        try {
+          const pluginUrl = `https://www.facebook.com/plugins/video.php?href=${encodeURIComponent(
+            resolvedUrl
+          )}&show_text=false&autoplay=true`;
+          const pluginRes = await safePublicFetch(pluginUrl, {
+            method: 'GET',
+            headers: desktopHeaders,
+            timeoutMs: 6500,
+          });
+          if (pluginRes.response.ok) {
+            const pluginHtml = (
+              await readCappedTextSnippet(pluginRes.response, MAX_FACEBOOK_HTML_BYTES)
+            ).text;
+            absorbHtml(pluginHtml, pluginUrl);
+          }
+        } catch {
+          // Done
+        }
+      }
+    }
+
+    const hdCandidates = Array.from(new Set(collectedHd));
+    const sdCandidates = Array.from(new Set(collectedSd));
 
     const variants: ExtractedDownloadVariant[] = [];
     if (hdCandidates[0]) {
@@ -237,17 +431,13 @@ async function extractFacebookVariants(rawUrl: string): Promise<MediaExtractionO
     }
 
     const deduped = dedupeVariants(variants);
-    const pluginMeta = pluginHtml
-      ? extractHtmlVideoMetadataAndCandidates(pluginHtml, pluginUrl)
-      : { title: undefined, thumbnailUrl: undefined };
-
     if (deduped.length > 0) {
       return {
         ok: true,
         provider: 'facebook',
         platformLabel: 'Facebook',
-        title: pluginMeta.title || pageMeta.title || 'Video Facebook',
-        thumbnailUrl: pluginMeta.thumbnailUrl || pageMeta.thumbnailUrl,
+        title: bestTitle || 'Video Facebook',
+        thumbnailUrl: bestThumb,
         canonicalUrl: resolvedUrl,
         variants: deduped,
         messageId: `${deduped.length} kualitas video Facebook berhasil diekstrak dan siap disimpan ke perangkat.`,
@@ -255,19 +445,22 @@ async function extractFacebookVariants(rawUrl: string): Promise<MediaExtractionO
       };
     }
 
+    const isShortShare = resolvedUrl.includes('/share/') || resolvedUrl.includes('fb.watch');
     return {
       ok: false,
       provider: 'facebook',
       platformLabel: 'Facebook',
-      title: pluginMeta.title || pageMeta.title || 'Video Facebook',
-      thumbnailUrl: pluginMeta.thumbnailUrl || pageMeta.thumbnailUrl,
+      title: bestTitle || 'Video Facebook',
+      thumbnailUrl: bestThumb,
       canonicalUrl: resolvedUrl,
       variants: [],
       errorCode: 'FACEBOOK_PRIVATE_OR_LOGIN_REQUIRED',
-      messageId:
-        'Video Facebook tidak menyediakan stream MP4 publik (kemungkinan video privat, grup tertutup, atau memerlukan login Facebook). Pastikan postingan diatur ke Publik.',
-      messageEn:
-        'No public Facebook MP4 stream found (post may be private, restricted to friends/group, or require login).',
+      messageId: isShortShare
+        ? 'Tautan singkat Facebook (/share/ atau fb.watch) dibatasi oleh Facebook pada IP server cloud atau videonya privat. Buka video di Facebook lalu salin tautan lengkap (facebook.com/reel/... atau facebook.com/watch/?v=...) dan pastikan postingan bersifat Publik.'
+        : 'Video Facebook tidak menyediakan stream MP4 publik (kemungkinan video privat, grup tertutup, atau dibatasi Meta pada IP server cloud). Pastikan postingan diatur ke Publik.',
+      messageEn: isShortShare
+        ? 'Facebook blocked redirecting this short share link (/share/ or fb.watch) from the cloud server, or the post is private. Open the video in your browser and copy the full facebook.com/reel/... or facebook.com/watch/?v=... URL.'
+        : 'No public Facebook MP4 stream found (post may be private, restricted, or blocked on cloud server IPs).',
     };
   } catch (err) {
     return {

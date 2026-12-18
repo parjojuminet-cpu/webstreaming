@@ -66,7 +66,7 @@ export function extractFacebookVideoUrl(rawInput: string): string | null {
   const isVideoPath =
     /\/videos\/(?:[a-zA-Z0-9._-]+\/)?[0-9]{5,30}$/.test(cleanPath) ||
     /^\/reel\/[a-zA-Z0-9_-]{5,30}$/.test(cleanPath) ||
-    /^\/share\/[vr]\/[a-zA-Z0-9_-]{4,64}$/.test(cleanPath);
+    /^\/share\/(?:[vrp]\/)?[a-zA-Z0-9._-]{4,64}$/.test(cleanPath);
 
   if (!isWatchPath && !isVideoPath) {
     return null;

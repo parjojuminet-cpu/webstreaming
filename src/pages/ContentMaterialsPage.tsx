@@ -441,7 +441,7 @@ export const ContentMaterialsPage: React.FC<ContentMaterialsPageProps> = ({
             </div>
 
             <div className="flex flex-col sm:flex-row gap-2.5">
-              <div className="relative flex-1">
+              <div className="flex-1 flex items-center gap-1 min-h-[46px] pl-3.5 pr-1.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus-within:ring-2 focus-within:ring-emerald-600 focus-within:border-emerald-600">
                 <input
                   id="material-url-input"
                   type="url"
@@ -449,9 +449,9 @@ export const ContentMaterialsPage: React.FC<ContentMaterialsPageProps> = ({
                   value={linkInput}
                   onChange={(e) => setLinkInput(e.target.value)}
                   placeholder="https://www.facebook.com/watch/?v=... atau https://x.com/.../status/..."
-                  className="w-full min-h-[46px] pl-3.5 pr-20 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  className="flex-1 min-w-0 bg-transparent py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none"
                 />
-                <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                <div className="flex items-center gap-1 shrink-0">
                   {linkInput && (
                     <button
                       type="button"
