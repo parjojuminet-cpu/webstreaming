@@ -1,5 +1,5 @@
 import React from 'react';
-import { Clapperboard, Compass, Home, Search, User } from 'lucide-react';
+import { Clapperboard, Compass, FolderDown, Home, User } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import type { LocaleCode, ViewRoute } from '../../types/vyora';
 
@@ -43,11 +43,11 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
       icon: <Compass className="w-5 h-5" aria-hidden="true" />,
     },
     {
-      id: 'search',
-      label: locale === 'id' ? 'Cari' : 'Search',
-      route: 'search',
-      isActive: activeRoute === 'search',
-      icon: <Search className="w-5 h-5" aria-hidden="true" />,
+      id: 'materials',
+      label: locale === 'id' ? 'Bahan' : 'Assets',
+      route: 'content-materials',
+      isActive: activeRoute === 'content-materials',
+      icon: <FolderDown className="w-5 h-5" aria-hidden="true" />,
     },
     {
       id: 'studio',

@@ -58,6 +58,7 @@ export interface Dictionary {
     home: string;
     explore: string;
     categories: string;
+    materials: string;
     pricing: string;
     guide: string;
     search: string;
@@ -130,6 +131,7 @@ export const TRANSLATIONS: Record<LocaleCode, Dictionary> = {
       home: 'Home',
       explore: 'Explore',
       categories: 'Categories',
+      materials: 'Content Assets',
       pricing: 'Pricing',
       guide: 'Guide',
       search: 'Search',
@@ -200,6 +202,7 @@ export const TRANSLATIONS: Record<LocaleCode, Dictionary> = {
       home: 'Beranda',
       explore: 'Jelajah',
       categories: 'Kategori',
+      materials: 'Bahan Konten',
       pricing: 'Harga',
       guide: 'Panduan',
       search: 'Cari',

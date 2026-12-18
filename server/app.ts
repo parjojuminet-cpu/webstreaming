@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import dotenv from 'dotenv';
 import {
@@ -73,6 +75,7 @@ import {
   createCloudflareTusDirectUpload,
   deleteCloudflareVideo,
   getCloudflareVideoStatus,
+  getOrEnableCloudflareDownload,
   isCloudflareSigningConfigured,
   isCloudflareStreamConfigured,
   signCloudflareStreamToken,
@@ -93,7 +96,12 @@ import {
   verifyExclusiveLocalThumbnail,
   type NormalizedMediaProvider,
 } from './mediaLifecycle.ts';
-import { inspectUniversalVideoLink } from './videoInspector.ts';
+import { inspectUniversalVideoLink, safePublicFetch } from './videoInspector.ts';
+import {
+  extractDownloadableMediaFromUrl,
+  type ExtractedDownloadVariant,
+  type MediaExtractionOutcome,
+} from './mediaExtractor.ts';
 import firebaseConfig from '../firebase-applet-config.json' with { type: 'json' };
 import { extractYouTubeEmbedTarget } from '../src/utils/youtube.ts';
 import {
@@ -536,6 +544,251 @@ function signSandboxOrderToken(paymentId: string, userId: string, amount: number
     .createHmac('sha256', PLAYBACK_SECRET)
     .update(`sandbox:${paymentId}:${userId}:${amount}`)
     .digest('hex');
+}
+
+interface MaterialDownloadTokenPayload {
+  v: 1;
+  kind: 'remote' | 'local_file';
+  target: string;
+  filename: string;
+  mimeType: string;
+  videoId?: string;
+  creatorPreview?: boolean;
+  exp: number;
+  jti: string;
+}
+
+const MATERIAL_TOKEN_TTL_MS = 20 * 60 * 1000;
+const materialExtractBucket = new Map<string, { count: number; resetAt: number }>();
+
+function rateLimitMaterialExtract(req: Request, res: Response, next: NextFunction): void {
+  const ip = req.ip || 'unknown';
+  const now = Date.now();
+  if (materialExtractBucket.size > 1500) {
+    for (const [k, v] of materialExtractBucket.entries()) {
+      if (now > v.resetAt) materialExtractBucket.delete(k);
+    }
+  }
+  const entry = materialExtractBucket.get(ip);
+  if (!entry || now > entry.resetAt) {
+    materialExtractBucket.set(ip, { count: 1, resetAt: now + 60_000 });
+    next();
+    return;
+  }
+  entry.count += 1;
+  if (entry.count > 30) {
+    res.status(429).json({
+      ok: false,
+      error: 'Terlalu banyak permintaan ekstraksi tautan. Tunggu 1 menit lalu coba lagi.',
+    });
+    return;
+  }
+  next();
+}
+
+function sanitizeDownloadFilename(rawTitle: string, formatHint: string): string {
+  const extMap: Record<string, string> = {
+    mp4: '.mp4',
+    webm: '.webm',
+    mov: '.mov',
+    m4v: '.m4v',
+    mkv: '.mkv',
+  };
+  const ext = extMap[formatHint.toLowerCase()] || '.mp4';
+  const base = rawTitle
+    .normalize('NFKD')
+    .replace(/[^\x20-\x7E]/g, '')
+    .replace(/\.[^/.]+$/, '')
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 72)
+    .toLowerCase();
+  const safeBase = base.length >= 2 ? base : 'video';
+  return safeBase.startsWith('deloken-') ? `${safeBase}${ext}` : `deloken-${safeBase}${ext}`;
+}
+
+function signMaterialDownloadToken(payload: MaterialDownloadTokenPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', PLAYBACK_SECRET)
+    .update(`mat:${encoded}`)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifyMaterialDownloadToken(token: string): MaterialDownloadTokenPayload | null {
+  if (typeof token !== 'string' || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', PLAYBACK_SECRET)
+    .update(`mat:${encoded}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(encoded, 'base64url').toString('utf-8')
+    ) as MaterialDownloadTokenPayload;
+    if (
+      !parsed ||
+      parsed.v !== 1 ||
+      (parsed.kind !== 'remote' && parsed.kind !== 'local_file') ||
+      typeof parsed.target !== 'string' ||
+      !parsed.target ||
+      typeof parsed.filename !== 'string' ||
+      !parsed.filename ||
+      typeof parsed.exp !== 'number' ||
+      Date.now() > parsed.exp
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function mapVariantsWithSignedDownloads(
+  variants: ExtractedDownloadVariant[],
+  baseTitle: string,
+  opts?: { videoId?: string; creatorPreview?: boolean }
+) {
+  const now = Date.now();
+  return variants.flatMap((v) => {
+    const filename = sanitizeDownloadFilename(baseTitle, v.format);
+    if (v.localFileRef) {
+      const token = signMaterialDownloadToken({
+        v: 1,
+        kind: 'local_file',
+        target: v.localFileRef,
+        filename,
+        mimeType: v.mimeType || 'video/mp4',
+        videoId: opts?.videoId,
+        creatorPreview: opts?.creatorPreview,
+        exp: now + MATERIAL_TOKEN_TTL_MS,
+        jti: crypto.randomUUID(),
+      });
+      return [
+        {
+          id: v.id,
+          label: v.label,
+          quality: v.quality,
+          format: v.format,
+          mimeType: v.mimeType,
+          sizeBytes: v.sizeBytes,
+          recommended: v.recommended,
+          filename,
+          downloadUrl: `/api/materials/download?token=${encodeURIComponent(token)}`,
+        },
+      ];
+    }
+
+    if (v.directUrl) {
+      const guard = parseStrictHttpsUrl(v.directUrl, {
+        allowBareHostname: false,
+        allowLocalHttp: false,
+      });
+      if (!guard.ok) return [];
+      const token = signMaterialDownloadToken({
+        v: 1,
+        kind: 'remote',
+        target: guard.url.toString(),
+        filename,
+        mimeType: v.mimeType || 'video/mp4',
+        videoId: opts?.videoId,
+        creatorPreview: opts?.creatorPreview,
+        exp: now + MATERIAL_TOKEN_TTL_MS,
+        jti: crypto.randomUUID(),
+      });
+      return [
+        {
+          id: v.id,
+          label: v.label,
+          quality: v.quality,
+          format: v.format,
+          mimeType: v.mimeType,
+          sizeBytes: v.sizeBytes,
+          recommended: v.recommended,
+          filename,
+          downloadUrl: `/api/materials/download?token=${encodeURIComponent(token)}`,
+          directUrl: guard.url.toString(),
+        },
+      ];
+    }
+
+    return [];
+  });
+}
+
+function buildCanonicalUrlForBinding(binding: CreatorMediaBinding): string | null {
+  const ref = binding.assetRef.trim();
+  switch (binding.provider) {
+    case 'facebook':
+      return extractFacebookVideoUrl(ref);
+    case 'instagram': {
+      const ig = extractInstagramPostInfo(ref);
+      return ig?.canonicalUrl ?? null;
+    }
+    case 'x': {
+      const xp = extractXPostInfo(ref);
+      return xp?.canonicalUrl ?? null;
+    }
+    case 'tiktok': {
+      const tt = extractTikTokVideoInfo(ref);
+      return tt?.canonicalUrl ?? null;
+    }
+    case 'streamable': {
+      const stId = extractStreamableId(ref);
+      return stId ? `https://streamable.com/${stId}` : null;
+    }
+    case 'vimeo': {
+      const vm = extractVimeoVideoRef(ref);
+      return vm ? vm.canonicalUrl : null;
+    }
+    case 'google_drive': {
+      const gd =
+        extractGoogleDriveFileInfo(ref) || extractGoogleDriveFileInfo(`google_drive:${ref}`);
+      return gd ? gd.canonicalUrl : null;
+    }
+    case 'archive_org': {
+      const ao =
+        extractArchiveOrgInfo(ref) || extractArchiveOrgInfo(`archive_org:${ref}`);
+      return ao ? ao.canonicalUrl : null;
+    }
+    case 'youtube': {
+      const yt = extractYouTubeEmbedTarget(ref);
+      if (yt?.kind === 'video') {
+        return `https://www.youtube.com/watch?v=${yt.videoId}`;
+      }
+      return null;
+    }
+    case 'direct_video': {
+      const clean = ref.startsWith('direct:') ? ref.slice('direct:'.length).trim() : ref;
+      const g = parseStrictHttpsUrl(clean, { allowBareHostname: false });
+      return g.ok ? g.url.toString() : null;
+    }
+    case 'html_embed': {
+      const clean = ref.startsWith('html:') ? ref.slice('html:'.length).trim() : ref;
+      const g = parseStrictHttpsUrl(clean, { allowBareHostname: false });
+      return g.ok ? g.url.toString() : null;
+    }
+    default: {
+      if (ref.startsWith('http://') || ref.startsWith('https://')) {
+        const g = parseStrictHttpsUrl(ref, { allowBareHostname: false });
+        return g.ok ? g.url.toString() : null;
+      }
+      return null;
+    }
+  }
 }
 
 // Simple per-IP rate limiter for API routes
@@ -2678,6 +2931,627 @@ export function createApiApp(): Express {
     const stream = fs.createReadStream(targetFile);
     stream.pipe(res);
     res.on('close', () => stream.destroy());
+  });
+
+  app.post(
+    '/api/materials/extract-link',
+    optionalAuth,
+    rateLimitMaterialExtract,
+    async (req: AuthedRequest, res) => {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawUrl || rawUrl.length > 2048) {
+        res.status(400).json({
+          ok: false,
+          provider: 'unknown',
+          platformLabel: 'URL',
+          title: 'Tautan tidak valid',
+          canonicalUrl: '',
+          variants: [],
+          errorCode: 'INVALID_OR_UNSAFE_URL',
+          messageId: 'Masukkan tautan video HTTPS yang valid (maksimal 2048 karakter).',
+          messageEn: 'Enter a valid HTTPS video URL (max 2048 characters).',
+        });
+        return;
+      }
+
+      try {
+        const outcome: MediaExtractionOutcome = await extractDownloadableMediaFromUrl(rawUrl);
+        if (
+          !outcome.ok &&
+          (outcome.errorCode === 'INVALID_OR_UNSAFE_URL' ||
+            outcome.errorCode === 'URL_VALIDATION_FAILED' ||
+            outcome.errorCode === 'PRIVATE_NETWORK_BLOCKED' ||
+            outcome.errorCode === 'EMPTY_URL')
+        ) {
+          res.status(400).json({
+            ...outcome,
+            variants: [],
+          });
+          return;
+        }
+
+        const signedVariants = mapVariantsWithSignedDownloads(
+          outcome.variants,
+          outcome.title || 'deloken-material'
+        );
+
+        res.json({
+          ...outcome,
+          ok: outcome.ok && signedVariants.length > 0,
+          variants: signedVariants,
+        });
+      } catch (err) {
+        res.status(502).json({
+          ok: false,
+          provider: 'unknown',
+          platformLabel: 'Ekstraktor',
+          title: 'Gagal memproses tautan',
+          canonicalUrl: rawUrl,
+          variants: [],
+          errorCode: 'EXTRACTION_FAILED',
+          messageId:
+            err instanceof Error
+              ? err.message
+              : 'Gagal mengekstrak media dari tautan eksternal.',
+          messageEn:
+            err instanceof Error
+              ? err.message
+              : 'Failed to extract media from the provided URL.',
+        });
+      }
+    }
+  );
+
+  app.post('/api/materials/resolve-registered', optionalAuth, async (req: AuthedRequest, res) => {
+    const videoId = req.body?.videoId;
+    if (!isValidSafeId(videoId)) {
+      res.status(400).json({
+        ok: false,
+        error: 'ID video tidak valid.',
+        messageId: 'ID video tidak valid.',
+        messageEn: 'Invalid video ID.',
+      });
+      return;
+    }
+
+    const sqlReady = isSqlConfigured();
+    const now = Date.now();
+    let record: ServerEntitlement | null = null;
+    let mediaBinding: CreatorMediaBinding | null = null;
+    let resolvedVideo: Awaited<ReturnType<typeof resolveServerVideoEntry>> = null;
+    let videoLifecycleState: Awaited<ReturnType<typeof resolveServerVideoState>>['state'] =
+      'unavailable';
+    let latestDeletionJob: VideoDeletionJobRecord | null = null;
+
+    try {
+      const [ctx, videoState, priorJob] = await Promise.all([
+        sqlReady
+          ? getStreamAuthContextSql(req.user?.uid, videoId)
+          : Promise.resolve({
+              entitlement: null,
+              mediaBinding: loadLedger().creatorMedia?.[videoId] ?? null,
+            }),
+        resolveServerVideoState(
+          videoId,
+          firebaseConfig.projectId,
+          firebaseConfig.firestoreDatabaseId,
+          req.user?.rawIdToken
+        ),
+        fetchLatestDeletionJob(videoId).catch(() => null),
+      ]);
+      record = ctx.entitlement;
+      mediaBinding = ctx.mediaBinding;
+      resolvedVideo = videoState.entry;
+      videoLifecycleState = videoState.state;
+      latestDeletionJob = priorJob;
+
+      if (!mediaBinding && req.user?.rawIdToken) {
+        const firestoreBinding = await resolveFirestoreVideoAssetForUser(
+          videoId,
+          req.user.rawIdToken
+        );
+        if (firestoreBinding) {
+          mediaBinding = firestoreBinding;
+          if (sqlReady) {
+            void upsertCreatorMediaSql({
+              videoId: firestoreBinding.videoId,
+              creatorId: firestoreBinding.creatorId,
+              provider: firestoreBinding.provider,
+              assetRef: firestoreBinding.assetRef,
+              updatedAtIso: firestoreBinding.updatedAtIso,
+            }).catch(() => {});
+          }
+        }
+      }
+
+      if (mediaBinding) {
+        const healed = normalizeMediaSource(mediaBinding.provider, mediaBinding.assetRef);
+        if (
+          healed.provider !== 'unknown' &&
+          (healed.provider !== mediaBinding.provider || healed.assetRef !== mediaBinding.assetRef)
+        ) {
+          mediaBinding = {
+            ...mediaBinding,
+            provider: healed.provider,
+            assetRef: healed.assetRef,
+            updatedAtIso: new Date().toISOString(),
+          };
+        }
+      }
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal memeriksa data video.',
+      });
+      return;
+    }
+
+    const activeDeletionBlock =
+      blockedVideoStatuses.get(videoId) === 'deletion_pending' ||
+      blockedVideoStatuses.get(videoId) === 'deleted' ||
+      Boolean(
+        latestDeletionJob &&
+          (latestDeletionJob.status === 'pending' ||
+            latestDeletionJob.status === 'asset_deleted' ||
+            latestDeletionJob.status === 'metadata_deleted' ||
+            latestDeletionJob.status === 'completed')
+      );
+
+    if (videoLifecycleState === 'deletion_pending' || activeDeletionBlock) {
+      res.status(410).json({
+        ok: false,
+        errorCode: 'VIDEO_DELETED_OR_PENDING',
+        messageId: 'Video ini telah dihapus atau sedang dalam proses penghapusan.',
+        messageEn: 'This video has been deleted or is pending deletion.',
+      });
+      return;
+    }
+
+    if (
+      videoLifecycleState === 'archived' ||
+      blockedVideoStatuses.get(videoId) === 'archived'
+    ) {
+      res.status(403).json({
+        ok: false,
+        errorCode: 'VIDEO_ARCHIVED',
+        messageId: 'Video ini telah diarsipkan dan tidak lagi tersedia.',
+        messageEn: 'This video has been archived and is no longer available.',
+      });
+      return;
+    }
+
+    if (videoLifecycleState === 'not_found') {
+      res.status(404).json({
+        ok: false,
+        errorCode: 'VIDEO_NOT_FOUND',
+        messageId: 'Video tidak ditemukan dalam katalog.',
+        messageEn: 'Video not found in catalog.',
+      });
+      return;
+    }
+
+    if (videoLifecycleState === 'unavailable') {
+      res.status(403).json({
+        ok: false,
+        errorCode: 'VIDEO_UNAVAILABLE',
+        messageId: 'Video ini belum dipublikasikan atau tidak tersedia.',
+        messageEn: 'This video is not published or unavailable.',
+      });
+      return;
+    }
+
+    const isCreatorOwner = Boolean(
+      req.user?.uid &&
+        ((resolvedVideo && resolvedVideo.creatorId === req.user.uid) ||
+          (mediaBinding && mediaBinding.creatorId === req.user.uid))
+    );
+    const isAdminViewer = req.user ? await isServerAdmin(req.user) : false;
+
+    if (videoLifecycleState !== 'published' && !isCreatorOwner && !isAdminViewer) {
+      res.status(403).json({
+        ok: false,
+        errorCode: 'VIDEO_NOT_PUBLISHED',
+        messageId: 'Video ini belum dipublikasikan untuk umum.',
+        messageEn: 'This video is not publicly available.',
+      });
+      return;
+    }
+
+    const isFreeRelease = Boolean(
+      resolvedVideo &&
+        resolvedVideo.priceUsd === 0 &&
+        resolvedVideo.priceIdr === 0 &&
+        resolvedVideo.creditCost === 0
+    );
+    const hasPaidEntitlement = Boolean(
+      record && record.status !== 'revoked' && now < record.expiresAtMs
+    );
+
+    const videoTitle = resolvedVideo?.title || videoId;
+    const creatorPreviewFlag = !isCreatorOwner ? false : videoLifecycleState !== 'published';
+
+    if (!isFreeRelease && !hasPaidEntitlement && !isCreatorOwner && !isAdminViewer) {
+      res.json({
+        ok: false,
+        requiresUnlock: true,
+        videoId,
+        provider: mediaBinding?.provider || 'unknown',
+        platformLabel: 'DELOKEN',
+        title: videoTitle,
+        canonicalUrl: '',
+        variants: [],
+        errorCode: 'ENTITLEMENT_REQUIRED',
+        messageId:
+          'Tayangan berbayar ini perlu dibuka aksesnya terlebih dahulu sebelum bahan videonya dapat diunduh ke perangkat.',
+        messageEn:
+          'This paid release must be unlocked before its video file can be downloaded to your device.',
+      });
+      return;
+    }
+
+    if (!mediaBinding) {
+      res.json({
+        ok: false,
+        requiresUnlock: false,
+        videoId,
+        provider: 'unknown',
+        platformLabel: 'DELOKEN',
+        title: videoTitle,
+        canonicalUrl: '',
+        variants: [],
+        errorCode: 'MEDIA_SOURCE_NOT_LINKED',
+        messageId:
+          'Sumber berkas video untuk tayangan ini belum disinkronkan di server pemutaran.',
+        messageEn: 'Video source file for this release is not yet linked on the media server.',
+      });
+      return;
+    }
+
+    // 1. Uploaded local file on server storage
+    if (
+      mediaBinding.provider === 'private_storage' &&
+      mediaBinding.assetRef.startsWith('private/uploads/')
+    ) {
+      const relParts = mediaBinding.assetRef.replace('private/uploads/', '').split('/');
+      const targetFile =
+        relParts.length === 2
+          ? safeResolveUploadedAsset(UPLOADS_DIR, relParts[0], relParts[1])
+          : null;
+      if (targetFile && fs.existsSync(targetFile)) {
+        const stat = fs.statSync(targetFile);
+        const ext = path.extname(relParts[1]).toLowerCase();
+        const spec = ALLOWED_VIDEO_EXTENSIONS[ext];
+        const fmt = (ext.replace(/^\./, '') || 'mp4') as ExtractedDownloadVariant['format'];
+        const variants = mapVariantsWithSignedDownloads(
+          [
+            {
+              id: 'deloken-local',
+              label: `Berkas Asli DELOKEN (${fmt.toUpperCase()})`,
+              quality: 'Original',
+              format:
+                fmt === 'mp4' || fmt === 'webm' || fmt === 'mov' || fmt === 'm4v' || fmt === 'mkv'
+                  ? fmt
+                  : 'mp4',
+              mimeType: spec?.mime || mediaBinding.mimeType || 'video/mp4',
+              localFileRef: `${relParts[0]}/${relParts[1]}`,
+              sizeBytes: stat.size,
+              recommended: true,
+            },
+          ],
+          videoTitle,
+          { videoId, creatorPreview: creatorPreviewFlag }
+        );
+        res.json({
+          ok: true,
+          requiresUnlock: false,
+          videoId,
+          provider: 'private_storage',
+          platformLabel: 'DELOKEN Server',
+          title: videoTitle,
+          canonicalUrl: '',
+          variants,
+          messageId: 'File video DELOKEN siap diunduh ke perangkat.',
+          messageEn: 'DELOKEN video file ready to save to your device.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: false,
+        requiresUnlock: false,
+        videoId,
+        provider: 'private_storage',
+        platformLabel: 'DELOKEN Server',
+        title: videoTitle,
+        canonicalUrl: '',
+        variants: [],
+        errorCode: 'MEDIA_FILE_MISSING',
+        messageId:
+          'File video lokal untuk tayangan ini tidak ditemukan di penyimpanan server instance.',
+        messageEn: 'Local video file for this release was not found on server storage.',
+      });
+      return;
+    }
+
+    // 2. Cloudflare Stream asset -> fetch/enable MP4 download URL
+    if (
+      mediaBinding.provider === 'cloudflare_stream' &&
+      isValidSafeId(mediaBinding.assetRef.trim()) &&
+      mediaBinding.assetRef.trim() !== 'stream-cinema' &&
+      mediaBinding.assetRef.trim() !== 'stream-doc'
+    ) {
+      const cfUid = mediaBinding.assetRef.trim();
+      const cfDownload = await getOrEnableCloudflareDownload(cfUid);
+      if (cfDownload?.url) {
+        const variants = mapVariantsWithSignedDownloads(
+          [
+            {
+              id: 'cf-mp4',
+              label: 'Cloudflare Stream MP4',
+              quality: 'HD MP4',
+              format: 'mp4',
+              mimeType: 'video/mp4',
+              directUrl: cfDownload.url,
+              recommended: true,
+            },
+          ],
+          videoTitle,
+          { videoId, creatorPreview: creatorPreviewFlag }
+        );
+        res.json({
+          ok: variants.length > 0,
+          requiresUnlock: false,
+          videoId,
+          provider: 'cloudflare_stream',
+          platformLabel: 'Cloudflare Stream',
+          title: videoTitle,
+          canonicalUrl: '',
+          variants,
+          messageId: 'File MP4 dari Cloudflare Stream siap diunduh.',
+          messageEn: 'MP4 file from Cloudflare Stream is ready to download.',
+        });
+        return;
+      }
+
+      const isProcessing = cfDownload?.status === 'inprogress';
+      res.json({
+        ok: false,
+        requiresUnlock: false,
+        processing: isProcessing,
+        videoId,
+        provider: 'cloudflare_stream',
+        platformLabel: 'Cloudflare Stream',
+        title: videoTitle,
+        canonicalUrl: '',
+        variants: [],
+        errorCode: 'CLOUDFLARE_DOWNLOAD_NOT_READY',
+        messageId: isProcessing
+          ? `Cloudflare sedang menyiapkan file MP4 (${cfDownload?.percentComplete ?? 0}%). Tunggu beberapa detik lalu klik Siapkan Unduhan lagi.`
+          : 'Unduhan MP4 Cloudflare Stream belum aktif atau akun Cloudflare belum dikonfigurasi.',
+        messageEn: isProcessing
+          ? `Cloudflare is generating the MP4 file (${cfDownload?.percentComplete ?? 0}%). Retry in a few seconds.`
+          : 'Cloudflare Stream MP4 download is unavailable.',
+      });
+      return;
+    }
+
+    // 3. Preset HLS samples (`stream-cinema`, `stream-doc`) don't have single MP4 files
+    if (
+      mediaBinding.assetRef.trim() === 'stream-cinema' ||
+      mediaBinding.assetRef.trim() === 'stream-doc'
+    ) {
+      res.json({
+        ok: false,
+        requiresUnlock: false,
+        videoId,
+        provider: mediaBinding.provider,
+        platformLabel: 'DELOKEN HLS Demo',
+        title: videoTitle,
+        canonicalUrl: '',
+        variants: [],
+        errorCode: 'HLS_DEMO_ONLY',
+        messageId:
+          'Tayangan ini memakai stream pratinjau HLS bawaan tanpa file MP4 tunggal. Gunakan menu Ekstrak dari Link untuk mengunduh dari tautan video eksternal.',
+        messageEn:
+          'This demo release uses segmented HLS preview without a standalone MP4 file. Use Extract from Link for external video URLs.',
+      });
+      return;
+    }
+
+    // 4. External video source bound by creator (FB, IG, X, TikTok, Streamable, Vimeo, Drive, Archive, YouTube, Direct MP4)
+    const canonicalSourceUrl = buildCanonicalUrlForBinding(mediaBinding);
+    if (!canonicalSourceUrl) {
+      res.json({
+        ok: false,
+        requiresUnlock: false,
+        videoId,
+        provider: mediaBinding.provider,
+        platformLabel: mediaBinding.provider,
+        title: videoTitle,
+        canonicalUrl: '',
+        variants: [],
+        errorCode: 'UNSUPPORTED_REGISTERED_SOURCE',
+        messageId: `Sumber video (${mediaBinding.provider}) belum mendukung unduhan file MP4 langsung.`,
+        messageEn: `Source provider (${mediaBinding.provider}) does not expose a direct downloadable video file.`,
+      });
+      return;
+    }
+
+    const extracted = await extractDownloadableMediaFromUrl(canonicalSourceUrl);
+    const signedVariants = mapVariantsWithSignedDownloads(extracted.variants, videoTitle, {
+      videoId,
+      creatorPreview: creatorPreviewFlag,
+    });
+
+    res.json({
+      ...extracted,
+      ok: extracted.ok && signedVariants.length > 0,
+      requiresUnlock: false,
+      videoId,
+      title: videoTitle || extracted.title,
+      variants: signedVariants,
+    });
+  });
+
+  app.get('/api/materials/download', async (req, res) => {
+    const token = typeof req.query.token === 'string' ? req.query.token : '';
+    const payload = verifyMaterialDownloadToken(token);
+    if (!payload) {
+      res.status(403).json({ error: 'Token unduhan tidak valid atau sudah kedaluwarsa.' });
+      return;
+    }
+
+    if (payload.videoId) {
+      const blocked = await isPlaybackBlockedForToken({
+        v: 1,
+        uid: 'material-download',
+        videoId: payload.videoId,
+        streamKey: 'uploaded-file',
+        mode: 'full',
+        maxSeg: FULL_MAX_SEGMENT_INDEX,
+        exp: payload.exp,
+        jti: payload.jti,
+        creatorPreview: payload.creatorPreview,
+      });
+      if (blocked) {
+        res.status(403).json({ error: 'Video ini sudah diarsipkan atau dihapus.' });
+        return;
+      }
+    }
+
+    const safeFilename = sanitizeDownloadFilename(
+      payload.filename.replace(/\.[^/.]+$/, ''),
+      path.extname(payload.filename).replace(/^\./, '') || 'mp4'
+    );
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+
+    if (payload.kind === 'local_file') {
+      const parts = payload.target.split('/');
+      if (parts.length !== 2) {
+        res.status(400).json({ error: 'Referensi berkas lokal tidak valid.' });
+        return;
+      }
+      const targetFile = safeResolveUploadedAsset(UPLOADS_DIR, parts[0], parts[1]);
+      if (!targetFile || !fs.existsSync(targetFile)) {
+        res.status(404).json({ error: 'Berkas video lokal tidak ditemukan.' });
+        return;
+      }
+
+      const stat = fs.statSync(targetFile);
+      const total = stat.size;
+      const ext = path.extname(parts[1]).toLowerCase();
+      const contentType = ALLOWED_VIDEO_EXTENSIONS[ext]?.mime || payload.mimeType || 'video/mp4';
+      res.setHeader('Accept-Ranges', 'bytes');
+
+      const range = req.headers.range;
+      if (range) {
+        const match = /^bytes=(\d+)-(\d*)$/.exec(range);
+        if (!match) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return;
+        }
+        const start = Number(match[1]);
+        const end = match[2]
+          ? Math.min(total - 1, Number(match[2]))
+          : Math.min(total - 1, start + 4 * 1024 * 1024 - 1);
+        if (start >= total || start > end) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return;
+        }
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        res.setHeader('Content-Type', contentType);
+        const stream = fs.createReadStream(targetFile, { start, end });
+        stream.pipe(res);
+        res.on('close', () => stream.destroy());
+        return;
+      }
+
+      res.setHeader('Content-Length', String(total));
+      res.setHeader('Content-Type', contentType);
+      const stream = fs.createReadStream(targetFile);
+      stream.pipe(res);
+      res.on('close', () => stream.destroy());
+      return;
+    }
+
+    const urlGuard = parseStrictHttpsUrl(payload.target, {
+      allowBareHostname: false,
+      allowLocalHttp: false,
+    });
+    if (!urlGuard.ok) {
+      res.status(400).json({ error: 'Target unduhan eksternal tidak valid.' });
+      return;
+    }
+
+    const incomingRange =
+      typeof req.headers.range === 'string' && /^bytes=\d+-\d*$/.test(req.headers.range)
+        ? req.headers.range
+        : undefined;
+
+    try {
+      const { response: upstream } = await safePublicFetch(urlGuard.url.toString(), {
+        method: 'GET',
+        headers: {
+          Accept: 'video/*,application/octet-stream;q=0.9,*/*;q=0.5',
+          ...(incomingRange ? { Range: incomingRange } : {}),
+        },
+        timeoutMs: 25000,
+        maxRedirectHops: 4,
+      });
+
+      const upstreamType = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (!upstream.ok || !upstream.body || upstreamType.startsWith('text/html')) {
+        await upstream.body?.cancel().catch(() => {});
+        res.status(502).json({
+          error:
+            'Gagal mengunduh file video dari sumber eksternal (tautan CDN mungkin sudah kedaluwarsa, silakan ekstrak ulang).',
+        });
+        return;
+      }
+
+      const contentType =
+        upstreamType.split(';')[0].trim() || payload.mimeType || 'video/mp4';
+      const contentLength = upstream.headers.get('content-length');
+      const contentRange = upstream.headers.get('content-range');
+      const acceptRanges = upstream.headers.get('accept-ranges');
+
+      res.status(upstream.status === 206 ? 206 : 200);
+      res.setHeader('Content-Type', contentType);
+      if (contentLength && /^\d+$/.test(contentLength)) {
+        res.setHeader('Content-Length', contentLength);
+      }
+      if (contentRange) {
+        res.setHeader('Content-Range', contentRange);
+      }
+      if (acceptRanges) {
+        res.setHeader('Accept-Ranges', acceptRanges);
+      }
+
+      const nodeStream = Readable.fromWeb(
+        upstream.body as unknown as NodeWebReadableStream<Uint8Array>
+      );
+      nodeStream.on('error', () => {
+        if (!res.headersSent) {
+          res.status(502).end();
+        } else {
+          res.destroy();
+        }
+      });
+      res.on('close', () => {
+        nodeStream.destroy();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: 'Koneksi ke server video sumber terputus atau timeout saat mengunduh.',
+        });
+      }
+    }
   });
 
   app.get('/api/stream/master.m3u8', async (req, res) => {

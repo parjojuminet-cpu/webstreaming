@@ -38,6 +38,7 @@ import { CheckoutModal, type CheckoutTarget } from './components/checkout/Checko
 import { HomePage } from './pages/HomePage';
 import { ExplorePage } from './pages/ExplorePage';
 import { CategoriesPage } from './pages/CategoriesPage';
+import { ContentMaterialsPage } from './pages/ContentMaterialsPage';
 import { SearchPage } from './pages/SearchPage';
 import { PricingPage } from './pages/PricingPage';
 import { ContentDetailPage } from './pages/ContentDetailPage';
@@ -107,7 +108,10 @@ const DelokenAppShell: React.FC<{
     initialParsed.creatorId
   );
   const [selectedContentId, setSelectedContentId] = useState<string>(
-    initialParsed.contentId
+    initialParsed.route === 'detail' ? initialParsed.contentId : ''
+  );
+  const [selectedMaterialId, setSelectedMaterialId] = useState<string>(
+    initialParsed.route === 'content-materials' ? initialParsed.contentId : ''
   );
 
   const [liveVideos, setLiveVideos] = useState<ContentItem[]>([]);
@@ -200,7 +204,8 @@ const DelokenAppShell: React.FC<{
       const parsed = parseLocationRoute();
       setActivePlayerItem(null);
       setRoute(parsed.route);
-      setSelectedContentId(parsed.contentId);
+      setSelectedContentId(parsed.route === 'detail' ? parsed.contentId : '');
+      setSelectedMaterialId(parsed.route === 'content-materials' ? parsed.contentId : '');
       setSelectedCreatorId(parsed.creatorId);
       setSelectedCategory(parsed.category);
     };
@@ -269,6 +274,9 @@ const DelokenAppShell: React.FC<{
   }, [liveCreators, liveFollowerCounts]);
 
   const navigate = (nextRoute: ViewRoute) => {
+    if (nextRoute === 'content-materials') {
+      setSelectedMaterialId('');
+    }
     setRoute(nextRoute);
     commitHistoryUrl({
       route: nextRoute,
@@ -276,6 +284,17 @@ const DelokenAppShell: React.FC<{
       creatorId:
         nextRoute === 'creator' || nextRoute === 'explore' ? selectedCreatorId : null,
       category: nextRoute === 'explore' ? selectedCategory : 'All',
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleOpenMaterials = (item?: ContentItem) => {
+    const nextMaterialId = item?.id || '';
+    setSelectedMaterialId(nextMaterialId);
+    setRoute('content-materials');
+    commitHistoryUrl({
+      route: 'content-materials',
+      contentId: nextMaterialId,
     });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -489,6 +508,24 @@ const DelokenAppShell: React.FC<{
           />
         )}
 
+        {route === 'content-materials' && (
+          <ContentMaterialsPage
+            catalog={mergedCatalog}
+            locale={locale}
+            currency={currency}
+            preselectedVideoId={selectedMaterialId}
+            onSelectContent={handleSelectContent}
+            onRequestUnlock={(item) =>
+              setCheckoutTarget({
+                kind: 'video',
+                item,
+                initialMethod: currency === 'IDR' ? 'qris' : 'paypal',
+                resumeSeconds: 0,
+              })
+            }
+          />
+        )}
+
         {route === 'search' && (
           <SearchPage
             catalog={mergedCatalog}
@@ -560,6 +597,7 @@ const DelokenAppShell: React.FC<{
                 }
                 setReportTarget(item);
               }}
+              onOpenMaterials={(item) => handleOpenMaterials(item)}
             />
           ) : !catalogLoaded ? (
             <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-6 sm:py-10 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-5">

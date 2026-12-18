@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ChevronDown, Clapperboard, Globe, LogOut, Menu, Moon, Search, Shield, Sun, User, X } from 'lucide-react';
+import { ChevronDown, Clapperboard, FolderDown, Globe, LogOut, Menu, Moon, Search, Shield, Sun, User, X } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import type { LocaleCode, ViewRoute } from '../../types/vyora';
 import { TRANSLATIONS } from '../../i18n/translations';
@@ -57,6 +57,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   const navItems: { route: ViewRoute; label: string }[] = [
     { route: 'home', label: dict.nav.home },
     { route: 'explore', label: dict.nav.explore },
+    { route: 'content-materials', label: dict.nav.materials },
     { route: 'pricing', label: dict.nav.pricing },
     { route: 'guide', label: dict.nav.guide },
     { route: 'search', label: dict.nav.search },
@@ -127,6 +128,9 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <span className="inline-flex items-center gap-1.5">
                   {item.route === 'search' && (
                     <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  {item.route === 'content-materials' && (
+                    <FolderDown className="w-3.5 h-3.5" aria-hidden="true" />
                   )}
                   <span>{item.label}</span>
                 </span>
@@ -334,9 +338,11 @@ export const Navbar: React.FC<NavbarProps> = ({
             <nav aria-label="Mobile navigation" className="grid grid-cols-2 gap-2">
               {(
                 [
-                  { route: 'guide' as ViewRoute, label: dict.nav.guide },
+                  { route: 'content-materials' as ViewRoute, label: dict.nav.materials },
+                  { route: 'search' as ViewRoute, label: dict.nav.search },
                   { route: 'categories' as ViewRoute, label: dict.nav.categories },
                   { route: 'pricing' as ViewRoute, label: dict.nav.pricing },
+                  { route: 'guide' as ViewRoute, label: dict.nav.guide },
                   { route: 'about' as ViewRoute, label: dict.footer.about },
                 ] as const
               ).map((item) => {

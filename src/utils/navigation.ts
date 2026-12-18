@@ -12,6 +12,7 @@ const VALID_ROUTES = new Set<ViewRoute>([
   'home',
   'explore',
   'categories',
+  'content-materials',
   'search',
   'pricing',
   'detail',
@@ -32,6 +33,7 @@ const VALID_ROUTES = new Set<ViewRoute>([
 export function parseLocationRoute(search = typeof window !== 'undefined' ? window.location.search : ''): ParsedLocationRoute {
   const params = new URLSearchParams(search);
   const videoId = params.get('v')?.trim() || '';
+  const materialId = params.get('material')?.trim() || '';
   const creatorParam = params.get('creator')?.trim() || '';
   const catParam = params.get('cat')?.trim() || '';
   const pageParam = params.get('page')?.trim() || '';
@@ -66,7 +68,7 @@ export function parseLocationRoute(search = typeof window !== 'undefined' ? wind
 
   return {
     route,
-    contentId: '',
+    contentId: route === 'content-materials' ? materialId : '',
     creatorId: creatorParam || null,
     category,
   };
@@ -86,6 +88,9 @@ export function buildRouteUrl(state: {
     params.set('creator', state.creatorId);
   } else if (state.route !== 'home') {
     params.set('page', state.route);
+    if (state.route === 'content-materials' && state.contentId) {
+      params.set('material', state.contentId);
+    }
     if (state.route === 'explore') {
       if (state.category && state.category !== 'All') {
         params.set('cat', state.category);

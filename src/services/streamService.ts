@@ -806,3 +806,67 @@ export async function syncCreatorFollowCount(
     return null;
   }
 }
+
+export interface MaterialDownloadVariant {
+  id: string;
+  label: string;
+  quality: string;
+  format: 'mp4' | 'webm' | 'mov' | 'm4v' | 'mkv' | 'unknown';
+  mimeType: string;
+  sizeBytes?: number;
+  recommended?: boolean;
+  filename: string;
+  downloadUrl: string;
+  directUrl?: string;
+}
+
+export interface MaterialExtractionResponse {
+  ok: boolean;
+  requiresUnlock?: boolean;
+  processing?: boolean;
+  videoId?: string;
+  provider: string;
+  platformLabel: string;
+  title: string;
+  author?: string;
+  thumbnailUrl?: string;
+  durationSeconds?: number;
+  canonicalUrl: string;
+  variants: MaterialDownloadVariant[];
+  errorCode?: string;
+  messageId: string;
+  messageEn: string;
+}
+
+export async function extractMaterialFromLink(
+  url: string
+): Promise<MaterialExtractionResponse> {
+  const headers = await getBearerHeaders();
+  const res = await fetch('/api/materials/extract-link', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ url }),
+  });
+  const body = (await res.json().catch(() => null)) as MaterialExtractionResponse | null;
+  if (!body) {
+    throw new Error('Gagal membaca respons server saat memproses tautan.');
+  }
+  return body;
+}
+
+export async function resolveRegisteredVideoMaterial(
+  videoId: string
+): Promise<MaterialExtractionResponse> {
+  const headers = await getBearerHeaders();
+  const res = await fetch('/api/materials/resolve-registered', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ videoId }),
+  });
+  const body = (await res.json().catch(() => null)) as MaterialExtractionResponse | null;
+  if (!body) {
+    throw new Error('Gagal memuat sumber unduhan video terdaftar.');
+  }
+  return body;
+}
+

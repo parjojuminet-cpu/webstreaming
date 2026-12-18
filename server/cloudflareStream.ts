@@ -251,3 +251,45 @@ export async function deleteCloudflareVideo(
   return { deleted: true, alreadyMissing: false };
 }
 
+export async function getOrEnableCloudflareDownload(
+  uid: string
+): Promise<{ status: string; url?: string; percentComplete?: number } | null> {
+  if (!isCloudflareStreamConfigured()) return null;
+  const cleanUid = uid.trim();
+  if (!/^[a-zA-Z0-9_-]{8,128}$/.test(cleanUid)) return null;
+
+  const { accountId, apiToken } = getAccountAndToken();
+  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(
+    accountId
+  )}/stream/${encodeURIComponent(cleanUid)}/downloads`;
+
+  try {
+    let res = await fetch(endpoint, {
+      headers: { Authorization: `Bearer ${apiToken}` },
+      signal: AbortSignal.timeout(5000),
+    });
+    let json = (await res.json().catch(() => ({}))) as {
+      result?: { default?: { status?: string; url?: string; percentComplete?: number } };
+    };
+    if (!json.result?.default?.url) {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiToken}` },
+        signal: AbortSignal.timeout(5000),
+      });
+      json = (await res.json().catch(() => ({}))) as {
+        result?: { default?: { status?: string; url?: string; percentComplete?: number } };
+      };
+    }
+    const def = json.result?.default;
+    if (!def) return null;
+    return {
+      status: def.status || 'inprogress',
+      url: typeof def.url === 'string' && def.url.startsWith('https://') ? def.url : undefined,
+      percentComplete: typeof def.percentComplete === 'number' ? def.percentComplete : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+

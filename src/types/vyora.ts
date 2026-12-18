@@ -111,6 +111,7 @@ export type ViewRoute =
   | 'home'
   | 'explore'
   | 'categories'
+  | 'content-materials'
   | 'search'
   | 'pricing'
   | 'detail'

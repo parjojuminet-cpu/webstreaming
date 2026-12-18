@@ -7,6 +7,7 @@ import {
   Clock,
   Eye,
   Film,
+  FolderDown,
   Lock,
   Play,
   ShieldCheck,
@@ -63,6 +64,7 @@ interface ContentDetailPageProps {
   onToggleFollow?: (creatorId: string) => void;
   onRequestUnlock: (method: 'ppv' | 'credits', item: ContentItem) => void;
   onReportContent?: (item: ContentItem) => void;
+  onOpenMaterials?: (item: ContentItem) => void;
 }
 
 function formatResumeTime(seconds: number): string {
@@ -90,6 +92,7 @@ export const ContentDetailPage: React.FC<ContentDetailPageProps> = ({
   onToggleFollow,
   onRequestUnlock,
   onReportContent,
+  onOpenMaterials,
 }) => {
   const { firebaseUser, userProfile } = useAuth();
   const [streamAuth, setStreamAuth] = useState<StreamAuthorizationResponse | null>(null);
@@ -598,6 +601,17 @@ export const ContentDetailPage: React.FC<ContentDetailPageProps> = ({
                   >
                     {locale === 'id' ? 'Putar Tayangan Gratis' : 'Watch Free Release'}
                   </Button>
+                  {onOpenMaterials && (
+                    <Button
+                      variant="outline"
+                      size="md"
+                      className="w-full"
+                      leftIcon={<FolderDown className="w-4 h-4" />}
+                      onClick={() => onOpenMaterials(item)}
+                    >
+                      {locale === 'id' ? 'Unduh Bahan Konten' : 'Download Asset'}
+                    </Button>
+                  )}
                   {onReportContent && (
                     <button
                       type="button"
@@ -650,6 +664,17 @@ export const ContentDetailPage: React.FC<ContentDetailPageProps> = ({
                       ? 'Putar Tayangan Penuh'
                       : 'Watch Full Release'}
                   </Button>
+                  {onOpenMaterials && (
+                    <Button
+                      variant="outline"
+                      size="md"
+                      className="w-full"
+                      leftIcon={<FolderDown className="w-4 h-4" />}
+                      onClick={() => onOpenMaterials(item)}
+                    >
+                      {locale === 'id' ? 'Unduh Bahan Konten' : 'Download Asset'}
+                    </Button>
+                  )}
                   {onReportContent && (
                     <button
                       type="button"

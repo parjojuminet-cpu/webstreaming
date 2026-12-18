@@ -107,7 +107,7 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
   return false;
 }
 
-async function assertPublicRoutableTarget(
+export async function assertPublicRoutableTarget(
   rawUrl: string,
   allowedHosts?: ReadonlySet<string>
 ): Promise<URL> {
@@ -149,7 +149,7 @@ async function assertPublicRoutableTarget(
   return parsed;
 }
 
-async function readCappedTextSnippet(
+export async function readCappedTextSnippet(
   response: Response,
   maxBytes: number
 ): Promise<{ text: string; bytes: Uint8Array }> {
@@ -188,24 +188,29 @@ async function readCappedTextSnippet(
   };
 }
 
-async function safePublicFetch(
+export async function safePublicFetch(
   initialUrl: string,
   options: {
-    method: 'HEAD' | 'GET';
+    method: 'HEAD' | 'GET' | 'POST';
     headers?: Record<string, string>;
+    body?: string;
     allowedHosts?: ReadonlySet<string>;
+    timeoutMs?: number;
+    maxRedirectHops?: number;
   }
 ): Promise<{ response: Response; finalUrl: string }> {
   let currentUrl = initialUrl;
+  const maxHops = options.maxRedirectHops ?? MAX_REDIRECT_HOPS;
+  const timeoutMs = options.timeoutMs ?? INSPECT_TIMEOUT_MS;
 
-  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+  for (let hop = 0; hop <= maxHops; hop += 1) {
     const validatedUrl = await assertPublicRoutableTarget(
       currentUrl,
       options.allowedHosts
     );
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), INSPECT_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     let res: Response;
     try {
@@ -213,6 +218,7 @@ async function safePublicFetch(
         method: options.method,
         redirect: 'manual',
         signal: controller.signal,
+        body: options.method === 'POST' ? options.body : undefined,
         headers: {
           'User-Agent': 'DELOKEN-MediaInspector/1.0',
           ...(options.headers || {}),
@@ -227,7 +233,7 @@ async function safePublicFetch(
       if (!location) {
         return { response: res, finalUrl: validatedUrl.toString() };
       }
-      if (hop === MAX_REDIRECT_HOPS) {
+      if (hop === maxHops) {
         throw new Error('Too many HTTP redirects while inspecting video link.');
       }
       currentUrl = new URL(location, validatedUrl).toString();
@@ -240,7 +246,7 @@ async function safePublicFetch(
   throw new Error('Redirect limit exceeded.');
 }
 
-function decodeHtmlEntities(input: string): string {
+export function decodeHtmlEntities(input: string): string {
   return input
     .replace(/&amp;/gi, '&')
     .replace(/&quot;/gi, '"')
@@ -346,7 +352,7 @@ function extractMetaContents(html: string, keys: string[]): string[] {
   return out;
 }
 
-function extractHtmlVideoMetadataAndCandidates(
+export function extractHtmlVideoMetadataAndCandidates(
   html: string,
   baseUrl: string
 ): {
