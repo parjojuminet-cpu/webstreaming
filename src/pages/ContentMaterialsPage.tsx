@@ -277,6 +277,36 @@ export const ContentMaterialsPage: React.FC<ContentMaterialsPageProps> = ({
     document.body.removeChild(a);
   };
 
+  const fetchChunkWithRetry = async (
+    url: string,
+    rangeHeader: string,
+    retries = 2
+  ): Promise<Response> => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      try {
+        const res = await fetch(url, { headers: { Range: rangeHeader } });
+        if (res.status >= 500 && attempt < retries) {
+          await new Promise((r) => window.setTimeout(r, 450 * (attempt + 1)));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        lastError = err;
+        if (attempt < retries) {
+          await new Promise((r) => window.setTimeout(r, 450 * (attempt + 1)));
+        }
+      }
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new Error(
+          locale === 'id'
+            ? 'Koneksi terputus saat mengunduh video.'
+            : 'Connection interrupted while downloading video.'
+        );
+  };
+
   const handleSaveVariantToDevice = async (
     variant: MaterialDownloadVariant,
     variantKey: string
@@ -286,17 +316,42 @@ export const ContentMaterialsPage: React.FC<ContentMaterialsPageProps> = ({
       [variantKey]: { status: 'downloading', progressPct: 0 },
     }));
 
-    const CHUNK_SIZE = 3 * 1024 * 1024; // 3 MB per request (safely below Vercel 4.5MB serverless limit)
-    const MAX_BROWSER_BLOB_BYTES = 95 * 1024 * 1024;
+    const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB per chunk (fast inside Vercel timeout & well below 4.5MB limit)
+    const MAX_BROWSER_BLOB_BYTES = 80 * 1024 * 1024;
 
     try {
-      const firstRes = await fetch(variant.downloadUrl, {
-        headers: { Range: `bytes=0-${CHUNK_SIZE - 1}` },
-      });
+      const firstRes = await fetchChunkWithRetry(
+        variant.downloadUrl,
+        `bytes=0-${CHUNK_SIZE - 1}`,
+        2
+      );
 
       const firstType = (firstRes.headers.get('content-type') || '').toLowerCase();
       if (!firstRes.ok || firstType.includes('application/json') || firstType.startsWith('text/html')) {
-        const errPayload = (await firstRes.json().catch(() => null)) as { error?: string } | null;
+        const errPayload = (await firstRes.json().catch(() => null)) as {
+          error?: string;
+          code?: string;
+        } | null;
+
+        if (
+          errPayload?.code === 'UPSTREAM_NO_RANGE_TOO_LARGE' &&
+          isSafeHttpsHref(variant.directUrl)
+        ) {
+          triggerBrowserSave(variant.directUrl, variant.filename, true);
+          setDownloadStates((prev) => ({
+            ...prev,
+            [variantKey]: { status: 'done', progressPct: 100 },
+          }));
+          window.setTimeout(() => {
+            setDownloadStates((prev) => {
+              const next = { ...prev };
+              if (next[variantKey]?.status === 'done') delete next[variantKey];
+              return next;
+            });
+          }, 4000);
+          return;
+        }
+
         throw new Error(
           errPayload?.error ||
             (locale === 'id'
@@ -350,14 +405,16 @@ export const ContentMaterialsPage: React.FC<ContentMaterialsPageProps> = ({
           const end = totalBytes
             ? Math.min(totalBytes - 1, offset + CHUNK_SIZE - 1)
             : offset + CHUNK_SIZE - 1;
-          const nextRes = await fetch(variant.downloadUrl, {
-            headers: { Range: `bytes=${offset}-${end}` },
-          });
+          const nextRes = await fetchChunkWithRetry(
+            variant.downloadUrl,
+            `bytes=${offset}-${end}`,
+            2
+          );
           if (!nextRes.ok) {
             throw new Error(
               locale === 'id'
-                ? 'Koneksi terputus saat mengunduh bagian video.'
-                : 'Connection interrupted while downloading video chunk.'
+                ? 'Koneksi terputus saat mengunduh bagian video HD.'
+                : 'Connection interrupted while downloading HD video chunk.'
             );
           }
           const nextBuf = await nextRes.arrayBuffer();
@@ -386,7 +443,7 @@ export const ContentMaterialsPage: React.FC<ContentMaterialsPageProps> = ({
       const blob = new Blob(chunks, { type: contentType });
       const objectUrl = URL.createObjectURL(blob);
       triggerBrowserSave(objectUrl, variant.filename, false);
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
 
       setDownloadStates((prev) => ({
         ...prev,

@@ -729,6 +729,16 @@ function mapVariantsWithSignedDownloads(
         exp: now + MATERIAL_TOKEN_TTL_MS,
         jti: crypto.randomUUID(),
       });
+      let browserDirectUrl = guard.url.toString();
+      try {
+        const directParsed = new URL(browserDirectUrl);
+        if (directParsed.hostname.toLowerCase().endsWith('.fbcdn.net')) {
+          directParsed.searchParams.set('dl', '1');
+          browserDirectUrl = directParsed.toString();
+        }
+      } catch {
+        // Keep verified URL
+      }
       return [
         {
           id: v.id,
@@ -740,7 +750,7 @@ function mapVariantsWithSignedDownloads(
           recommended: v.recommended,
           filename,
           downloadUrl: `/api/materials/download?token=${encodeURIComponent(token)}`,
-          directUrl: guard.url.toString(),
+          directUrl: browserDirectUrl,
         },
       ];
     }
@@ -3475,7 +3485,7 @@ export function createApiApp(): Express {
         const start = Number(match[1]);
         const end = match[2]
           ? Math.min(total - 1, Number(match[2]))
-          : Math.min(total - 1, start + 4 * 1024 * 1024 - 1);
+          : Math.min(total - 1, start + 2 * 1024 * 1024 - 1);
         if (start >= total || start > end) {
           res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
           return;
@@ -3518,7 +3528,14 @@ export function createApiApp(): Express {
       cdnReferer = 'https://www.facebook.com/';
     } else if (targetHostname.endsWith('.cdninstagram.com') || targetHostname.endsWith('.instagram.com')) {
       cdnReferer = 'https://www.instagram.com/';
-    } else if (targetHostname.endsWith('.tiktokcdn.com') || targetHostname.endsWith('.tikwm.com')) {
+    } else if (
+      targetHostname.endsWith('.tiktokcdn.com') ||
+      targetHostname.endsWith('.tiktokcdn-us.com') ||
+      targetHostname.endsWith('.tiktokv.com') ||
+      targetHostname.endsWith('.ibytedtos.com') ||
+      targetHostname.endsWith('.muscdn.com') ||
+      targetHostname.endsWith('.tikwm.com')
+    ) {
       cdnReferer = 'https://www.tiktok.com/';
     } else if (targetHostname.endsWith('.twimg.com')) {
       cdnReferer = 'https://x.com/';
@@ -3555,6 +3572,24 @@ export function createApiApp(): Express {
       const contentLength = upstream.headers.get('content-length');
       const contentRange = upstream.headers.get('content-range');
       const acceptRanges = upstream.headers.get('accept-ranges');
+      const numericLength =
+        contentLength && /^\d+$/.test(contentLength) ? Number(contentLength) : null;
+
+      // If client asked for a chunked Range (for Vercel's 4.5MB limit) and upstream ignored Range with a >3.8MB 200 OK body,
+      // abort before exceeding serverless payload caps so frontend can fall back cleanly to direct CDN download.
+      if (
+        incomingRange &&
+        upstream.status !== 206 &&
+        (numericLength === null || numericLength > 3_800_000)
+      ) {
+        await upstream.body.cancel().catch(() => {});
+        res.status(422).json({
+          code: 'UPSTREAM_NO_RANGE_TOO_LARGE',
+          error:
+            'Server sumber video HD tidak mendukung potongan bertahap. Gunakan tautan unduhan langsung CDN.',
+        });
+        return;
+      }
 
       res.status(upstream.status === 206 ? 206 : 200);
       res.setHeader('Content-Type', contentType);

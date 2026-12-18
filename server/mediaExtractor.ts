@@ -112,6 +112,84 @@ function dedupeVariants(variants: ExtractedDownloadVariant[]): ExtractedDownload
   return out;
 }
 
+async function probeVariantReachability(
+  urlStr: string,
+  referer?: string
+): Promise<{ alive: boolean; sizeBytes?: number }> {
+  try {
+    const { response } = await safePublicFetch(urlStr, {
+      method: 'GET',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'video/*,application/octet-stream;q=0.9,*/*;q=0.5',
+        Range: 'bytes=0-0',
+        ...(referer ? { Referer: referer } : {}),
+      },
+      timeoutMs: 2600,
+      maxRedirectHops: 4,
+    });
+    const ct = (response.headers.get('content-type') || '').toLowerCase();
+    const cr = response.headers.get('content-range') || '';
+    const cl = Number(response.headers.get('content-length') || 0);
+    await response.body?.cancel().catch(() => {});
+
+    if (!response.ok || ct.startsWith('text/html')) {
+      return { alive: false };
+    }
+
+    let totalBytes: number | undefined;
+    const rangeMatch = /bytes\s+\d+-\d+\/(\d+)/i.exec(cr);
+    if (rangeMatch && Number(rangeMatch[1]) > 0) {
+      totalBytes = Number(rangeMatch[1]);
+    } else if (response.status === 200 && Number.isFinite(cl) && cl > 0) {
+      totalBytes = cl;
+    }
+
+    // Reject obvious dummy/stub payloads (e.g. 20-byte CDN placeholder)
+    if (typeof totalBytes === 'number' && totalBytes > 0 && totalBytes < 1024) {
+      return { alive: false };
+    }
+
+    return { alive: true, sizeBytes: totalBytes };
+  } catch {
+    // On timeout/transient network glitch, keep variant so user can still attempt download
+    return { alive: true };
+  }
+}
+
+async function enrichAndVerifyVariants(
+  variants: ExtractedDownloadVariant[],
+  referer?: string
+): Promise<ExtractedDownloadVariant[]> {
+  if (variants.length === 0) return [];
+  const headTargets = variants.slice(0, 4);
+  const tail = variants.slice(4);
+  const checks = await Promise.all(
+    headTargets.map(async (v) => {
+      if (!v.directUrl) return { variant: v, keep: true };
+      const probe = await probeVariantReachability(v.directUrl, referer);
+      if (!probe.alive) {
+        return { variant: v, keep: false };
+      }
+      return {
+        variant: {
+          ...v,
+          sizeBytes: probe.sizeBytes ?? v.sizeBytes,
+        },
+        keep: true,
+      };
+    })
+  );
+
+  const verified = checks.filter((c) => c.keep).map((c) => c.variant);
+  const combined = verified.length > 0 ? [...verified, ...tail] : variants;
+  if (combined.length > 0 && !combined.some((v) => v.recommended)) {
+    combined[0].recommended = true;
+  }
+  return combined;
+}
+
 function parseJsonEscapedString(rawSlice: string): string | null {
   try {
     return JSON.parse(`"${rawSlice}"`) as string;
@@ -215,6 +293,8 @@ function extractFacebookStreamsFromHtml(
       /"hd_src"\s*:\s*"(https:[^"]+)"/g,
       /"browser_native_hd_url"\s*:\s*"(https:[^"]+)"/g,
       /"playable_url_quality_hd"\s*:\s*"(https:[^"]+)"/g,
+      /"progressive_url"\s*:\s*"(https:[^"]+)"[^}]{0,240}?"quality"\s*:\s*"HD"/g,
+      /"quality"\s*:\s*"HD"[^}]{0,240}?"progressive_url"\s*:\s*"(https:[^"]+)"/g,
       /\bhd_src\s*:\s*"(https:[^"]+)"/g,
     ],
     baseUrl
@@ -227,6 +307,8 @@ function extractFacebookStreamsFromHtml(
       /"sd_src"\s*:\s*"(https:[^"]+)"/g,
       /"browser_native_sd_url"\s*:\s*"(https:[^"]+)"/g,
       /"playable_url"\s*:\s*"(https:[^"]+)"/g,
+      /"progressive_url"\s*:\s*"(https:[^"]+)"[^}]{0,240}?"quality"\s*:\s*"SD"/g,
+      /"quality"\s*:\s*"SD"[^}]{0,240}?"progressive_url"\s*:\s*"(https:[^"]+)"/g,
       /\bsd_src\s*:\s*"(https:[^"]+)"/g,
       /<meta[^>]+property=["']og:video(?::url|:secure_url)?["'][^>]+content=["'](https:[^"']+)["']/gi,
     ],
@@ -406,26 +488,52 @@ async function extractFacebookVariants(rawUrl: string): Promise<MediaExtractionO
     const hdCandidates = Array.from(new Set(collectedHd));
     const sdCandidates = Array.from(new Set(collectedSd));
 
+    let chosenHdUrl: string | undefined = hdCandidates[0];
+    let chosenHdSize: number | undefined;
+    if (hdCandidates.length > 0) {
+      for (const cand of hdCandidates.slice(0, 3)) {
+        const probe = await probeVariantReachability(cand, 'https://www.facebook.com/');
+        if (probe.alive) {
+          chosenHdUrl = cand;
+          chosenHdSize = probe.sizeBytes;
+          break;
+        }
+      }
+    }
+
+    let chosenSdUrl: string | undefined = sdCandidates[0];
+    let chosenSdSize: number | undefined;
+    if (sdCandidates.length > 0) {
+      const sdProbe = await probeVariantReachability(sdCandidates[0], 'https://www.facebook.com/');
+      if (sdProbe.alive) {
+        chosenSdSize = sdProbe.sizeBytes;
+      } else if (sdCandidates[1]) {
+        chosenSdUrl = sdCandidates[1];
+      }
+    }
+
     const variants: ExtractedDownloadVariant[] = [];
-    if (hdCandidates[0]) {
+    if (chosenHdUrl) {
       variants.push({
         id: 'fb-hd',
         label: 'Facebook Video HD (MP4)',
         quality: 'HD 720p/1080p',
         format: 'mp4',
         mimeType: 'video/mp4',
-        directUrl: hdCandidates[0],
+        directUrl: chosenHdUrl,
+        sizeBytes: chosenHdSize,
         recommended: true,
       });
     }
-    if (sdCandidates[0]) {
+    if (chosenSdUrl) {
       variants.push({
         id: 'fb-sd',
         label: 'Facebook Video SD (MP4)',
         quality: 'SD 480p/360p',
         format: 'mp4',
         mimeType: 'video/mp4',
-        directUrl: sdCandidates[0],
+        directUrl: chosenSdUrl,
+        sizeBytes: chosenSdSize,
         recommended: variants.length === 0,
       });
     }
@@ -925,7 +1033,10 @@ async function extractTikTokVariants(rawUrl: string): Promise<MediaExtractionOut
           }
         }
 
-        const deduped = dedupeVariants(variants);
+        const deduped = await enrichAndVerifyVariants(
+          dedupeVariants(variants),
+          'https://www.tiktok.com/'
+        );
         if (deduped.length > 0) {
           const safeCover = d.cover
             ? cleanMediaCandidateUrl(d.cover, 'https://www.tikwm.com') ?? undefined
@@ -1632,9 +1743,11 @@ export async function extractDownloadableMediaFromUrl(
         try {
           const parsedCandidate = new URL(u);
           const parsedBase = new URL(finalUrl);
+          const normCandPath = parsedCandidate.pathname.replace(/\/+$/, '');
+          const normBasePath = parsedBase.pathname.replace(/\/+$/, '');
           if (
             parsedCandidate.hostname === parsedBase.hostname &&
-            parsedCandidate.pathname === parsedBase.pathname &&
+            normCandPath === normBasePath &&
             !inferDirectFormatFromUrl(parsedCandidate)
           ) {
             return false;
